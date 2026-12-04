@@ -14,6 +14,8 @@
           flush_seconds: 2.0       # ... or when the oldest buffered event is this old
           read_mode: buffer        # v2: buffer (reads include unflushed events, provisional
                                    # ids) | flush (flush before reading in the writer)
+          settle_seconds: 0.5      # v2: cursor reads skip segments younger than this
+          late_segments: deliver   # v2: deliver | log (segments seen below a passed cursor)
 """
 
 from __future__ import annotations
@@ -26,7 +28,7 @@ from dagster._serdes import ConfigurableClass, ConfigurableClassData
 
 from dagster_gcs_storage.bucket import BucketStore, GCSBucketStore
 from dagster_gcs_storage.event_log import GCSEventLogStorage
-from dagster_gcs_storage.event_log_v2 import GCSEventLogStorageV2
+from dagster_gcs_storage.event_log_v2 import DEFAULT_SETTLE_SECONDS, GCSEventLogStorageV2
 from dagster_gcs_storage.runs import GCSRunStorage
 from dagster_gcs_storage.runs_v2 import GCSRunStorageV2, RunLocator
 
@@ -47,6 +49,8 @@ class GCSDagsterStorage(DagsterStorage, ConfigurableClass):
         flush_events: int = 50,
         flush_seconds: float = 2.0,
         read_mode: str = "buffer",
+        settle_seconds: float = DEFAULT_SETTLE_SECONDS,
+        late_segments: str = "deliver",
         inst_data: ConfigurableClassData | None = None,
         store: BucketStore | None = None,
     ) -> None:
@@ -65,6 +69,8 @@ class GCSDagsterStorage(DagsterStorage, ConfigurableClass):
                 flush_seconds=flush_seconds,
                 locator=locator,
                 read_mode=read_mode,
+                settle_seconds=settle_seconds,
+                late_segments=late_segments,
             )
         elif layout == "v1":
             self._run_storage = GCSRunStorage(self.store)
@@ -90,6 +96,10 @@ class GCSDagsterStorage(DagsterStorage, ConfigurableClass):
             "flush_events": Field(int, is_required=False, default_value=50),
             "flush_seconds": Field(float, is_required=False, default_value=2.0),
             "read_mode": Field(str, is_required=False, default_value="buffer"),
+            "settle_seconds": Field(
+                float, is_required=False, default_value=DEFAULT_SETTLE_SECONDS
+            ),
+            "late_segments": Field(str, is_required=False, default_value="deliver"),
         }
 
     @classmethod
