@@ -83,8 +83,14 @@ def pytest_unconfigure(config):
 
 @pytest.fixture
 def storage_config():
-    """Config for GCSDagsterStorage with a unique prefix per test."""
-    return {"bucket": TEST_BUCKET, "prefix": f"t/{uuid.uuid4().hex}"}
+    """Config for GCSDagsterStorage with a unique prefix per test.
+
+    EVENT_ID_SCHEME (block | time | runseq) overrides the storage's default id scheme.
+    """
+    config = {"bucket": TEST_BUCKET, "prefix": f"t/{uuid.uuid4().hex}"}
+    if os.environ.get("EVENT_ID_SCHEME"):
+        config["event_id_scheme"] = os.environ["EVENT_ID_SCHEME"]
+    return config
 
 
 # ---- per-suite scoring -------------------------------------------------------------------
