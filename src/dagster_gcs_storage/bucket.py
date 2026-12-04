@@ -25,6 +25,8 @@ class PreconditionFailed(Exception):
 class ObjectInfo:
     key: str
     generation: int
+    #: custom object metadata, as returned by the listing (None when the object has none)
+    metadata: dict[str, str] | None = None
 
 
 class RequestCounter:
@@ -65,11 +67,18 @@ class BucketStore(ABC):
         """Return (data, generation), or None if absent."""
 
     @abstractmethod
-    def write(self, key: str, data: bytes, if_generation_match: int | None = None) -> int:
+    def write(
+        self,
+        key: str,
+        data: bytes,
+        if_generation_match: int | None = None,
+        metadata: dict[str, str] | None = None,
+    ) -> int:
         """Write and return the new generation.
 
         ``if_generation_match=0`` means create-only. Raises PreconditionFailed when the
-        precondition does not hold.
+        precondition does not hold. ``metadata`` is stored as custom object metadata, which
+        listings return without reading the object.
         """
 
     @abstractmethod
@@ -147,11 +156,19 @@ class GCSBucketStore(BucketStore):
             return None
         return data, int(blob.generation)
 
-    def write(self, key: str, data: bytes, if_generation_match: int | None = None) -> int:
+    def write(
+        self,
+        key: str,
+        data: bytes,
+        if_generation_match: int | None = None,
+        metadata: dict[str, str] | None = None,
+    ) -> int:
         from google.api_core.exceptions import PreconditionFailed as GPreconditionFailed
         from google.api_core.exceptions import TooManyRequests
 
         blob = self._bucket.blob(self._full(key))
+        if metadata:
+            blob.metadata = metadata
         for attempt in range(self.RATE_LIMIT_ATTEMPTS):
             self.requests.add("write")
             try:
@@ -191,7 +208,7 @@ class GCSBucketStore(BucketStore):
         for page in it.pages:
             self.requests.add("list")
             for blob in page:
-                yield ObjectInfo(self._rel(blob.name), int(blob.generation))
+                yield ObjectInfo(self._rel(blob.name), int(blob.generation), blob.metadata)
 
     def list_dirs(self, prefix: str) -> list[str]:
         it = self._client.list_blobs(self._bucket, prefix=self._full(prefix), delimiter="/")
