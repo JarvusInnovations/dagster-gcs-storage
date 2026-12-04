@@ -1,0 +1,32 @@
+"""Upstream TestRunStorage (vendored from dagster 1.13.31) against GCSRunStorage."""
+
+import dagster as dg
+import pytest
+from run_storage import TestRunStorage
+
+
+def gcs_instance(storage_config):
+    return dg.instance_for_test(
+        overrides={
+            "storage": {
+                "custom": {
+                    "module": "dagster_gcs_storage",
+                    "class": "GCSDagsterStorage",
+                    "config": storage_config,
+                }
+            }
+        }
+    )
+
+
+class TestGCSRunStorage(TestRunStorage):
+    __test__ = True
+
+    @pytest.fixture(name="instance", scope="function")
+    def instance(self, storage_config):
+        with gcs_instance(storage_config) as instance:
+            yield instance
+
+    @pytest.fixture(name="storage", scope="function")
+    def run_storage(self, instance):
+        yield instance.run_storage

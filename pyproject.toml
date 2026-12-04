@@ -18,3 +18,8 @@ dev = [
     "pytest>=9.2.0",
     "pytest-xdist>=3.8.0",
 ]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["tests/upstream", "tests"]
+addopts = "-p no:cacheprovider"

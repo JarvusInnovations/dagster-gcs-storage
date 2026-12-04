@@ -1,0 +1,174 @@
+"""Thin bucket interface over the handful of object operations this backend uses.
+
+Everything above this module talks to ``BucketStore`` only. ``GCSBucketStore`` is the one
+implementation; it runs against real GCS or, in tests, against fake-gcs-server through
+``STORAGE_EMULATOR_HOST``. Keys passed in and returned are relative to the configured prefix.
+"""
+
+from __future__ import annotations
+
+import os
+import threading
+from abc import ABC, abstractmethod
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+
+
+class PreconditionFailed(Exception):
+    """A generation precondition did not hold (HTTP 412)."""
+
+
+@dataclass(frozen=True)
+class ObjectInfo:
+    key: str
+    generation: int
+
+
+class RequestCounter:
+    """Counts bucket API requests, by operation. Thread-safe."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.counts: dict[str, int] = {}
+
+    def add(self, op: str, n: int = 1) -> None:
+        with self._lock:
+            self.counts[op] = self.counts.get(op, 0) + n
+
+    @property
+    def total(self) -> int:
+        with self._lock:
+            return sum(self.counts.values())
+
+    def reset(self) -> None:
+        with self._lock:
+            self.counts = {}
+
+
+class BucketStore(ABC):
+    def __init__(self) -> None:
+        self.requests = RequestCounter()
+
+    @abstractmethod
+    def read(self, key: str) -> tuple[bytes, int] | None:
+        """Return (data, generation), or None if absent."""
+
+    @abstractmethod
+    def write(self, key: str, data: bytes, if_generation_match: int | None = None) -> int:
+        """Write and return the new generation.
+
+        ``if_generation_match=0`` means create-only. Raises PreconditionFailed when the
+        precondition does not hold.
+        """
+
+    @abstractmethod
+    def delete(self, key: str) -> None:
+        """Delete if present. Unconditional (the emulator ignores delete preconditions)."""
+
+    @abstractmethod
+    def list(self, prefix: str, start_offset: str | None = None) -> Iterator[ObjectInfo]:
+        """List objects under prefix in lexicographic key order."""
+
+    @abstractmethod
+    def list_dirs(self, prefix: str) -> list[str]:
+        """List immediate 'sub-directories' under prefix (delimiter '/')."""
+
+    def read_many(self, keys: list[str], max_workers: int = 16) -> dict[str, tuple[bytes, int] | None]:
+        if not keys:
+            return {}
+        if len(keys) == 1:
+            return {keys[0]: self.read(keys[0])}
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(keys))) as pool:
+            return dict(zip(keys, pool.map(self.read, keys)))
+
+    def delete_prefix(self, prefix: str) -> None:
+        keys = [o.key for o in self.list(prefix)]
+        if not keys:
+            return
+        with ThreadPoolExecutor(max_workers=min(16, len(keys))) as pool:
+            list(pool.map(self.delete, keys))
+
+
+class GCSBucketStore(BucketStore):
+    """``google-cloud-storage`` implementation.
+
+    Tested only against fake-gcs-server. Not yet exercised against a real GCS bucket.
+    """
+
+    def __init__(self, bucket: str, prefix: str = "", project: str | None = None) -> None:
+        super().__init__()
+        from google.cloud import storage
+
+        if os.environ.get("STORAGE_EMULATOR_HOST"):
+            from google.auth.credentials import AnonymousCredentials
+
+            self._client = storage.Client(
+                project=project or "emulator", credentials=AnonymousCredentials()
+            )
+        else:
+            self._client = storage.Client(project=project)
+        self._bucket = self._client.bucket(bucket)
+        self.bucket_name = bucket
+        self.prefix = prefix.strip("/") + "/" if prefix.strip("/") else ""
+
+    def _full(self, key: str) -> str:
+        return self.prefix + key
+
+    def _rel(self, name: str) -> str:
+        return name[len(self.prefix) :]
+
+    def read(self, key: str) -> tuple[bytes, int] | None:
+        from google.api_core.exceptions import NotFound
+
+        blob = self._bucket.blob(self._full(key))
+        self.requests.add("read")
+        try:
+            data = blob.download_as_bytes()
+        except NotFound:
+            return None
+        return data, int(blob.generation)
+
+    def write(self, key: str, data: bytes, if_generation_match: int | None = None) -> int:
+        from google.api_core.exceptions import PreconditionFailed as GPreconditionFailed
+
+        blob = self._bucket.blob(self._full(key))
+        self.requests.add("write")
+        try:
+            # retry=None: a retried conditional write could double-apply or spuriously 412.
+            blob.upload_from_string(
+                data,
+                content_type="application/octet-stream",
+                if_generation_match=if_generation_match,
+                retry=None,
+            )
+        except GPreconditionFailed as e:
+            raise PreconditionFailed(key) from e
+        return int(blob.generation)
+
+    def delete(self, key: str) -> None:
+        from google.api_core.exceptions import NotFound
+
+        self.requests.add("delete")
+        try:
+            self._bucket.blob(self._full(key)).delete()
+        except NotFound:
+            pass
+
+    def list(self, prefix: str, start_offset: str | None = None) -> Iterator[ObjectInfo]:
+        kwargs = {"prefix": self._full(prefix)}
+        if start_offset is not None:
+            kwargs["start_offset"] = self._full(start_offset)
+        it = self._client.list_blobs(self._bucket, **kwargs)
+        for page in it.pages:
+            self.requests.add("list")
+            for blob in page:
+                yield ObjectInfo(self._rel(blob.name), int(blob.generation))
+
+    def list_dirs(self, prefix: str) -> list[str]:
+        it = self._client.list_blobs(self._bucket, prefix=self._full(prefix), delimiter="/")
+        out: list[str] = []
+        for page in it.pages:
+            self.requests.add("list")
+            out.extend(self._rel(p) for p in page.prefixes)
+        return sorted(out)
