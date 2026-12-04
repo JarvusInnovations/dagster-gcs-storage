@@ -38,6 +38,25 @@ stored id. Any read that takes a storage-id cursor or id list first flushes this
 and maps provisional ids it had handed out to the real ids. A provisional id is not stable: the
 same event reads back with its real id after the flush. ``read_mode="flush"`` instead flushes the
 buffer before any read in the writing process, so every id a reader sees is final.
+
+Settle window: GCS takes a segment's generation tens of milliseconds before the write completes,
+so a segment still being written can carry a lower generation than one already listed. A reader
+that tails "after cursor N" would pass it and never return it. Every cursor read (a read after a
+storage-id cursor, ``get_maximum_record_id``) therefore returns only segments whose generation is
+at least ``settle_seconds`` older than the server's clock at the time of the listing (a lower bound
+on it, see ``bucket.ServerClock``); when the newest segment it would return is younger, it waits
+until that one has settled and lists again. Segments this process wrote wait too: returning them
+at once would let a cursor pass a lower generation another process is still writing. Reads
+without a cursor return everything listed. ``settle_seconds=0`` turns the window off.
+
+Late segments: a second line behind the window. Per run (and once globally) the process keeps
+the names of the segments it has listed and the highest storage id it has handed out or been
+given as a cursor. A segment that first appears with ids at or below that is logged as a warning
+and counted (``late_segments_detected``); with ``late_segments="deliver"`` (the default) its
+events are appended, once, to the next ``get_records_for_run`` tail in this process whose cursor
+has already passed them. Global cursor reads only log. Segments this process wrote itself are
+never reported late to it: a cursor above one of them came from this process's own (possibly
+provisional) ids, whose events the caller has already been given.
 """
 
 from __future__ import annotations
@@ -92,6 +111,8 @@ PROVISIONAL_BASE = 1 << 62
 EVENT_RUNS_PREFIX = "event-runs/"
 LATEST_PREFIX = "assets/latest/"
 CAS_ATTEMPTS = 30
+#: default settle window (seconds), from experiments/generation_order.py on real GCS (RESULTS.md)
+DEFAULT_SETTLE_SECONDS = 0.5
 
 #: flushed as soon as they are stored, so they are durable before the run reports success
 IMMEDIATE_TYPES = set(EVENT_TYPE_TO_PIPELINE_RUN_STATUS) | {
@@ -178,6 +199,20 @@ def _install_sigterm_flush() -> None:
         pass
 
 
+class _Scope:
+    """What this process has seen of one run's segments (or of all segments, scope "*")."""
+
+    __slots__ = ("late", "passed", "seen")
+
+    def __init__(self, seen: set[str], passed: int) -> None:
+        self.seen = seen
+        self.passed = passed  # highest storage id handed out or taken as a cursor
+        self.late: list[ObjectInfo] = []  # late segments not yet delivered
+
+
+GLOBAL_SCOPE = "\0all"
+
+
 class GCSEventLogStorageV2(GCSEventLogStorage):
     """Event log, layout v2 (see module docstring)."""
 
@@ -192,6 +227,8 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
         locator: RunLocator | None = None,
         read_mode: str = "buffer",
         flush_on_sigterm: bool = True,
+        settle_seconds: float = DEFAULT_SETTLE_SECONDS,
+        late_segments: str = "deliver",
     ) -> None:
         if id_scheme not in ("generation", "time", "block"):
             raise ValueError(f"event_id_scheme {id_scheme!r} is not supported by layout v2")
@@ -200,6 +237,10 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
         if read_mode not in ("buffer", "flush"):
             raise ValueError(f"read_mode must be buffer or flush, not {read_mode!r}")
         self.read_mode = read_mode
+        if late_segments not in ("deliver", "log"):
+            raise ValueError(f"late_segments must be deliver or log, not {late_segments!r}")
+        self.settle_seconds = max(0.0, float(settle_seconds))
+        self.late_mode = late_segments
         self.id_scheme = id_scheme
         self.allocator = None if id_scheme == "generation" else self.allocator  # type: ignore[assignment]
         self.locator = locator or RunLocator(store)
@@ -209,6 +250,13 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
         self.segments_written = 0
         self.latest_writes = 0
         self.latest_conflicts = 0
+        self.settle_waits = 0
+        self.settle_wait_seconds = 0.0
+        self.late_segments_detected = 0
+        self.late_events_delivered = 0
+        self._scopes: dict[str, _Scope] = {}
+        self._own: set[str] = set()  # segments this process wrote: never late to itself
+        self._scope_lock = threading.Lock()
 
         self._buf_lock = threading.RLock()
         self._flush_lock = threading.RLock()
@@ -324,29 +372,135 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
                 _Ev(sid, e) for e, sid in self._pending if run_id is None or e.run_id == run_id
             ]
 
+    def _run_infos(self, run_id: str) -> list[ObjectInfo]:
+        if not run_id:
+            return [o for o in self._list_segments(EVENTS_PREFIX) if f"/{RUNLESS_DIR}/" in o.key]
+        infos = [o for p in self._run_prefixes(run_id) for o in self._list_segments(p)]
+        if not infos:
+            extra = self._event_runs_prefix(run_id)
+            if extra:
+                infos = self._list_segments(extra)
+        return infos
+
     def _run_events(self, run_id: str) -> list[_Ev]:
         local = self._pending_evs(run_id)  # first: in flush mode this writes the buffer
-        if not run_id:
-            infos = [o for o in self._list_segments(EVENTS_PREFIX) if f"/{RUNLESS_DIR}/" in o.key]
-        else:
-            infos = [o for p in self._run_prefixes(run_id) for o in self._list_segments(p)]
-            if not infos:
-                extra = self._event_runs_prefix(run_id)
-                if extra:
-                    infos = self._list_segments(extra)
+        infos = self._run_infos(run_id)
+        self._observe(run_id, infos)
         out = self._load_segments(infos) + local
         out.sort(key=lambda e: e.storage_id)
         return out
 
     def _all_events(self, after: int | None = None) -> list[_Ev]:
-        local = self._pending_evs()
-        infos = self._list_segments(EVENTS_PREFIX)
-        if after is not None:
+        """Every event; with ``after``, a cursor read: only settled segments, nothing buffered."""
+        if after is None:
+            local = self._pending_evs()
+            infos = self._list_segments(EVENTS_PREFIX)
+            self._observe(GLOBAL_SCOPE, infos)
+        else:
+            local = []
+            self._pass(GLOBAL_SCOPE, after)
+            infos = self._settled_infos(lambda: self._list_segments(EVENTS_PREFIX), after,
+                                        GLOBAL_SCOPE)
             infos = [o for o in infos if self._seg_bounds(o)[1] > after]
         out = self._load_segments(infos) + local
         if after is not None:
             out = [e for e in out if e.storage_id > after]
         out.sort(key=lambda e: e.storage_id)
+        return out
+
+    # ---- settle window and late segments -------------------------------------------------
+
+    def _settling(self) -> bool:
+        return self.settle_seconds > 0 and self.allocator is None
+
+    def _cutoff(self, at: float) -> int:
+        """The highest generation that has settled at monotonic time ``at``: the server's clock
+        (lower bound) minus the settle window, in generation units (microseconds)."""
+        now = self.store.clock.now(at)
+        if now is None:  # a store that reports no server time: fall back to the host clock
+            now = time.time() - (time.monotonic() - at)
+        return int((now - self.settle_seconds) * 1e6)
+
+    def _settled_infos(self, list_fn, after: int | None, scope: str) -> list[ObjectInfo]:
+        """List segments for a cursor read and keep the settled ones. When the newest segment
+        the read would return has not settled, wait until it has and list again (once)."""
+        t = time.monotonic()
+        infos = list_fn()
+        if self._settling():
+            cutoff = self._cutoff(t)
+            newest = max(
+                (o.generation for o in infos if after is None or self._seg_bounds(o)[1] > after),
+                default=None,
+            )
+            if newest is not None and newest > cutoff:
+                wait = min((newest - cutoff) / 1e6, self.settle_seconds + 1.0)
+                self.settle_waits += 1
+                self.settle_wait_seconds += wait
+                time.sleep(wait)
+                t = time.monotonic()
+                infos = list_fn()
+                cutoff = self._cutoff(t)
+            self._observe(scope, infos)
+            return [o for o in infos if o.generation <= cutoff]
+        self._observe(scope, infos)
+        return infos
+
+    def _pass(self, scope: str, storage_id: int | None) -> None:
+        """Note a storage id handed out by, or taken as a cursor by, a read in this scope."""
+        if storage_id is None or storage_id >= PROVISIONAL_BASE:
+            return
+        with self._scope_lock:
+            st = self._scopes.get(scope)
+            if st is None:
+                return  # nothing listed yet: the first listing sets what has been seen
+            st.passed = max(st.passed, storage_id)
+
+    def _observe(self, scope: str, infos: Sequence[ObjectInfo]) -> None:
+        """Record a listing of the scope's segments; detect segments that appear below an id
+        this process has already handed out or been given as a cursor."""
+        late = []
+        with self._scope_lock:
+            st = self._scopes.get(scope)
+            if st is None:
+                self._scopes[scope] = _Scope({o.key for o in infos}, -1)
+                return
+            for o in infos:
+                if o.key in st.seen:
+                    continue
+                st.seen.add(o.key)
+                if o.key not in self._own and self._seg_bounds(o)[0] <= st.passed:
+                    late.append(o)
+            passed = st.passed
+            if late and self.late_mode == "deliver" and scope != GLOBAL_SCOPE:
+                st.late.extend(late)
+        for o in late:
+            self.late_segments_detected += 1
+            log.warning(
+                "dagster-gcs-storage: segment %s (generation %d) appeared below a storage id this "
+                "process already passed (%d), %.3f s of generation below it; %s",
+                o.key, o.generation, passed, (passed // LINE_FACTOR - o.generation) / 1e6,
+                "its events go to the next tail of the run"
+                if self.late_mode == "deliver" and scope != GLOBAL_SCOPE
+                else "cursor readers that passed it will not return its events",
+            )
+
+    def _take_late(self, run_id: str, after: int, types) -> list[_Ev]:
+        """Events of late segments of the run at or below ``after`` (a tail whose cursor has
+        passed them), each delivered once."""
+        with self._scope_lock:
+            st = self._scopes.get(run_id)
+            if st is None or not st.late:
+                return []
+            take = [o for o in st.late if self._seg_bounds(o)[0] <= after]
+            st.late = [o for o in st.late if self._seg_bounds(o)[0] > after]
+        if not take:
+            return []
+        out = [
+            e for e in self._load_segments(take)
+            if e.storage_id <= after and (not types or e.event_type in types)
+        ]
+        out.sort(key=lambda e: e.storage_id)
+        self.late_events_delivered += len(out)
         return out
 
     # ---- writes -------------------------------------------------------------------------
@@ -440,6 +594,8 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
         else:
             raise RuntimeError("could not find a free segment name")
         self.segments_written += 1
+        with self._scope_lock:
+            self._own.add(key)
         evs = []
         for i, (e, sid) in enumerate(chunk):
             real = sid if explicit else generation_id(gen, i)
@@ -509,15 +665,56 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
             c = EventLogCursor.parse(cursor)
             if c.is_id_cursor():
                 self._settle()
-                cursor = EventLogCursor.from_storage_id(
-                    self._cursor_value(c.storage_id())  # type: ignore[arg-type]
-                ).to_string()
-        return super().get_records_for_run(run_id, cursor, of_type, limit, ascending)
+                sid = self._cursor_value(c.storage_id())
+                if ascending and self.allocator is None:
+                    return self._tail_run(run_id, sid, of_type, limit)  # type: ignore[arg-type]
+                cursor = EventLogCursor.from_storage_id(sid).to_string()  # type: ignore[arg-type]
+        conn = super().get_records_for_run(run_id, cursor, of_type, limit, ascending)
+        if ascending and conn.records:
+            self._pass(run_id, conn.records[-1].storage_id)
+        return conn
+
+    def _tail_run(self, run_id: str, after: int, of_type, limit) -> EventLogConnection:
+        """``get_records_for_run`` after an id cursor, ascending: settled segments only, plus
+        late segments this tail has already passed (see the module docstring)."""
+        types = (
+            {of_type} if isinstance(of_type, DagsterEventType) else (set(of_type) if of_type else None)
+        )
+        self._pass(run_id, after)
+        infos = self._settled_infos(lambda: self._run_infos(run_id), after, run_id)
+        self._pass(run_id, after)  # again: the first listing of the run creates its scope
+        infos = [o for o in infos if self._seg_bounds(o)[1] > after]
+        evs = sorted(
+            (e for e in self._load_segments(infos) if e.storage_id > after),
+            key=lambda e: e.storage_id,
+        )
+        if types:
+            evs = [e for e in evs if e.event_type in types]
+        has_more = bool(limit and len(evs) > limit)
+        if limit:
+            evs = evs[:limit]
+        late = self._take_late(run_id, after, types) if self.late_mode == "deliver" else []
+        if evs:
+            self._pass(run_id, evs[-1].storage_id)
+        next_cursor = EventLogCursor.from_storage_id(evs[-1].storage_id if evs else after)
+        return EventLogConnection(
+            records=[e.record() for e in evs + late],
+            cursor=next_cursor.to_string(),
+            has_more=has_more,
+        )
 
     def _filter(self, f):
         if f.after_cursor is not None or f.before_cursor is not None or f.storage_ids:
             self._settle()
-        return super()._filter(f)
+        out = super()._filter(f)
+        if out:
+            self._pass(GLOBAL_SCOPE, max(e.storage_id for e in out))
+        return out
+
+    def _filter_source(self, after: int | None) -> list[_Ev]:
+        if after is not None and self.allocator is None:
+            return self._all_events(after=after)
+        return self._all_events()
 
     def get_logs_for_all_runs_by_log_id(self, after_cursor=-1, dagster_event_type=None, limit=None):
         self._settle()
@@ -534,12 +731,17 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
             out[e.storage_id] = e.entry
             if limit and len(out) >= limit:
                 break
+        if out:
+            self._pass(GLOBAL_SCOPE, max(out))
         return out
 
     def get_maximum_record_id(self) -> int | None:
+        """The highest settled storage id (waits for the newest segment to settle)."""
         self._settle()
-        bounds = [self._seg_bounds(o)[1] for o in self._list_segments(EVENTS_PREFIX)]
-        return max(bounds, default=None)
+        infos = self._settled_infos(lambda: self._list_segments(EVENTS_PREFIX), None, GLOBAL_SCOPE)
+        top = max((self._seg_bounds(o)[1] for o in infos), default=None)
+        self._pass(GLOBAL_SCOPE, top)
+        return top
 
     # ---- deletes ------------------------------------------------------------------------
 
@@ -558,6 +760,8 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
             self.store.delete_prefix(p)
             for k in [k for k in self._segs if k.startswith(p)]:
                 del self._segs[k]
+        with self._scope_lock:
+            self._scopes.pop(run_id, None)
 
     def wipe(self) -> None:
         with self._buf_lock:
@@ -572,6 +776,9 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
         self._segs.clear()
         self._dates.clear()
         self._prov_map.clear()
+        with self._scope_lock:
+            self._scopes.clear()
+            self._own.clear()
 
     def wipe_asset(self, asset_key: AssetKey) -> None:
         ts = get_current_timestamp()
