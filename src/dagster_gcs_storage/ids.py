@@ -41,6 +41,9 @@ class EventIdAllocator(ABC):
     def reset(self) -> None:
         """Forget local state (after a wipe)."""
 
+    def on_conflict(self, run_id: str) -> None:
+        """A create-only write found the id already taken in this run."""
+
 
 class BlockIdAllocator(EventIdAllocator):
     name = "block"
@@ -125,6 +128,11 @@ class RunSeqIdAllocator(EventIdAllocator):
     def reset(self) -> None:
         with self._lock:
             self._state.clear()
+
+    def on_conflict(self, run_id: str) -> None:
+        # Another writer is appending to this run: re-seed the sequence from what is stored.
+        with self._lock:
+            self._state.pop(run_id, None)
 
     def _ordinal(self, run_id: str) -> int:
         if not run_id:

@@ -49,7 +49,7 @@ from dagster._core.storage.event_log.base import (
 from dagster._serdes import deserialize_value, serialize_value
 
 from dagster_gcs_storage._stubs import stub
-from dagster_gcs_storage.bucket import BucketStore
+from dagster_gcs_storage.bucket import BucketStore, PreconditionFailed
 from dagster_gcs_storage.ids import (
     BlockIdAllocator,
     EventIdAllocator,
@@ -105,8 +105,16 @@ class GCSEventLogStorage(EventLogStorage):
     SUPPORTS_CONCURRENCY_LIMITS = False
     SUPPORTS_ASSET_CHECKS = False
 
-    def __init__(self, store: BucketStore, id_scheme: str = "block", block_size: int = 100) -> None:
+    def __init__(
+        self,
+        store: BucketStore,
+        id_scheme: str = "time",
+        block_size: int = 100,
+        write_attempts: int = 5,
+    ) -> None:
         self.store = store
+        self.write_attempts = write_attempts
+        self.id_conflicts = 0
         self.id_scheme = id_scheme
         self.allocator = self._make_allocator(id_scheme, block_size)
         self._cache: dict[str, list[_Ev]] = {}
@@ -190,10 +198,20 @@ class GCSEventLogStorage(EventLogStorage):
         for e in events:
             by_run[e.run_id].append(e)
         for run_id, evs in by_run.items():
-            ids = self.allocator.allocate(run_id, len(evs))
-            key = f"{_run_dir(run_id)}{ids[0]:020d}.json"
-            body = {"events": [[i, serialize_value(e)] for i, e in zip(ids, evs)]}
-            self.store.write(key, json.dumps(body).encode(), if_generation_match=0)
+            for attempt in range(self.write_attempts):
+                ids = self.allocator.allocate(run_id, len(evs))
+                key = f"{_run_dir(run_id)}{ids[0]:020d}.json"
+                body = {"events": [[i, serialize_value(e)] for i, e in zip(ids, evs)]}
+                try:
+                    self.store.write(key, json.dumps(body).encode(), if_generation_match=0)
+                    break
+                except PreconditionFailed:
+                    # Another writer already used this id in this run. Create-only writes catch
+                    # that; take fresh ids and try again.
+                    self.id_conflicts += 1
+                    if attempt == self.write_attempts - 1:
+                        raise
+                    self.allocator.on_conflict(run_id)
             with self._cache_lock:
                 self._cache[key] = [_Ev(i, e) for i, e in zip(ids, evs)]
 
