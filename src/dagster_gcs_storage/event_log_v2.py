@@ -31,7 +31,8 @@ Buffering: each process buffers events and flushes them as one segment per run w
 ``flush_events`` events have accumulated, when the oldest has waited ``flush_seconds`` (a
 background thread checks), immediately for run status changes, step terminal events and asset
 materializations, observations and failed materializations, for events with no run, and on
-``dispose()`` and at interpreter exit. A buffered event has no generation yet, so reads in the
+``dispose()``, at interpreter exit and on SIGTERM (when the process has no SIGTERM handler of
+its own). A buffered event has no generation yet, so reads in the
 writing process include it with a provisional id (``2**62`` + a counter), which sorts after every
 stored id. Any read that takes a storage-id cursor or id list first flushes this process's buffer
 and maps provisional ids it had handed out to the real ids. A provisional id is not stable: the
@@ -46,6 +47,7 @@ import json
 import logging
 import os
 import random
+import signal
 import threading
 import time
 import uuid
@@ -152,6 +154,30 @@ def _flush_all_at_exit() -> None:
             log.exception("dagster-gcs-storage: flush at exit failed")
 
 
+_sigterm_pid = 0
+
+
+def _on_sigterm(signum, frame) -> None:
+    _flush_all_at_exit()
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
+def _install_sigterm_flush() -> None:
+    """Flush on SIGTERM, then die of SIGTERM as before. Only when the process has no SIGTERM
+    handler of its own (Python's default ends the process without running atexit hooks), and
+    only from the main thread."""
+    global _sigterm_pid
+    if _sigterm_pid == os.getpid() or threading.current_thread() is not threading.main_thread():
+        return
+    try:
+        if signal.getsignal(signal.SIGTERM) == signal.SIG_DFL:
+            signal.signal(signal.SIGTERM, _on_sigterm)
+        _sigterm_pid = os.getpid()
+    except (ValueError, OSError):
+        pass
+
+
 class GCSEventLogStorageV2(GCSEventLogStorage):
     """Event log, layout v2 (see module docstring)."""
 
@@ -165,6 +191,7 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
         latest_min_interval: float = 1.0,
         locator: RunLocator | None = None,
         read_mode: str = "buffer",
+        flush_on_sigterm: bool = True,
     ) -> None:
         if id_scheme not in ("generation", "time", "block"):
             raise ValueError(f"event_id_scheme {id_scheme!r} is not supported by layout v2")
@@ -183,7 +210,7 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
         self.latest_writes = 0
         self.latest_conflicts = 0
 
-        self._buf_lock = threading.Lock()
+        self._buf_lock = threading.RLock()
         self._flush_lock = threading.RLock()
         self._pending: list[tuple[EventLogEntry, int]] = []  # (entry, provisional or real id)
         self._pending_pid = os.getpid()
@@ -200,6 +227,8 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         _live.add(self)
+        if flush_on_sigterm:
+            _install_sigterm_flush()
 
     # ---- dates and object names ---------------------------------------------------------
 
