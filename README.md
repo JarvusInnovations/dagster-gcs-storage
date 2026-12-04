@@ -11,20 +11,44 @@ zero between runs, where keeping a Postgres instance alive costs more than the p
 **Experimental.** This repository is a set of experiments, not a supported package. See
 [`experiments/RESULTS.md`](experiments/RESULTS.md) for what works, what is stubbed and what was
 measured. Everything has been run against the `fake-gcs-server` emulator and against a real GCS
-bucket; the upstream suite scores are the same on both. On real GCS, writes to one object name
-are rate-limited to about one per second, so anything that funnels writes through a single
-object (the run counter, the `block` event id counter) is capped at that rate.
+bucket. On real GCS, writes to one object name are rate-limited to about one per second after a
+burst of about ten, so the default layout (v2) avoids funnelling routine writes through a single
+object.
+
+Two layouts are selectable with `layout`:
+
+- **v2 (default):** runs under date paths with their indexed columns in object metadata, a
+  create-only pointer per run id, no run counter object; events buffered per process and written
+  as immutable JSONL segments, with ids taken from the segment's GCS generation; one small
+  "latest" object per asset key for asset lookups.
+- **v1:** one object per run and one object per `store_event` call, a run counter object, and
+  event ids assigned before the write (`time`, `block` or `runseq`). Kept for comparison.
 
 ## Supported model
 
 - **Single writer per run.** Concurrent writers to one run are not a supported model, and the
   backend does not bring in SQL or block storage to support them. Dagster's multiprocess
-  executor does write events for one run from several processes; see the event-id results in
-  `RESULTS.md` for what that means here.
+  executor does write events for one run from several processes; with v2 each process writes its
+  own segments and ids follow segment commit order, but on real GCS a segment written at the same
+  moment as another can become visible a little later with a lower id, so a log tail by storage-id
+  cursor can rarely skip it (1 of 600 concurrent segments in one run; see `RESULTS.md`, layout v2,
+  experiment A). A full re-read always sees every event.
+- **Buffered events (v2).** Each process buffers events and writes them every `flush_events`
+  events or `flush_seconds` seconds (50 and 2 s by default). Run status changes, step terminal
+  events (success, failure, skip, retry) and asset materializations, observations and failed
+  materializations are written at once, together with everything buffered before them, so they
+  are durable before the run reports success. Everything else is written on the next flush, on
+  `dispose()`, at interpreter exit and on SIGTERM. **A hard kill (SIGKILL, OOM kill, machine loss)
+  loses up to `flush_seconds` of non-critical events (log lines, engine events) from the killed
+  process**, and leaves the run in its last status (`STARTED`), as any Dagster storage would without
+  run monitoring. Within the writing process, reads include its unwritten events
+  (`read_mode: buffer`, with provisional ids that change once written) or write them first
+  (`read_mode: flush`).
 - **No daemon.** No schedules, sensors, backfills, run queue, concurrency pools or daemon
   heartbeats. Schedule storage is `None`.
-- Reads list objects and filter in memory. That is fine for hundreds or a few thousand runs, not
-  for high-volume deployments.
+- Reads list objects and filter in memory. v2 sorts and filters runs from listing metadata and
+  reads only the run bodies it returns; event history queries still list every segment. That is
+  fine for hundreds or a few thousand runs, not for high-volume deployments.
 
 ## Configuration
 
@@ -37,7 +61,12 @@ storage:
     config:
       bucket: my-bucket
       prefix: dagster        # optional; every object lives under this prefix
-      event_id_scheme: time  # time (default) | block | runseq (see RESULTS.md)
+      layout: v2             # v2 (default) | v1
+      event_id_scheme: generation  # v2: generation (default) | time | block
+                                   # v1: time (default) | block | runseq (see RESULTS.md)
+      flush_events: 50       # v2: write the event buffer at this many events ...
+      flush_seconds: 2.0     # ... or when its oldest event is this old
+      read_mode: buffer      # v2: buffer | flush (see "Supported model")
 ```
 
 The bucket is reached with Application Default Credentials. When `STORAGE_EMULATOR_HOST` is set,
@@ -49,14 +78,32 @@ as dagster-gcp's `GCSPickleIOManager` (the smoke example does).
 
 ## Layout in the bucket
 
+Layout v2 (default):
+
+```
+by-id/<run_id>                               run pointer: date path; its generation is the run's storage_id
+runs/YYYY/MM/DD/<run_id>.json                one object per run; indexed columns in custom metadata
+events/YYYY/MM/DD/<run_id>/<writer>-<n>.jsonl  one immutable segment per flush per run
+events/YYYY/MM/DD/_runless/<writer>-<n>.jsonl  events with no run
+event-runs/<run_id>                          date of a run's events when the run has no by-id pointer
+assets/latest/<asset key>                    latest materialization/observation/planned/failed, per partition
+assets/wipes/<asset key>                     asset wipe tombstones
+snapshots/<snapshot_id>                      job and execution plan snapshots, content-addressed
+kv/<key>                                     daemon cursor key-value pairs
+```
+
+`YYYY/MM/DD` is the UTC date the run was added; a run that runs past midnight keeps its events
+under that date. An event's `storage_id` is `generation(segment) * 1000 + line`.
+
+Layout v1:
+
 ```
 runs/<run_id>.json                 one object per run
-snapshots/<snapshot_id>            job and execution plan snapshots, content-addressed
-kv/<key>                           daemon cursor key-value pairs
 events/<run_id>/<storage_id>.json  one object per store_event / store_event_batch call
 assets/wipes/<asset key>           asset wipe tombstones
 meta/run_counter                   run ordinal counter (compare-and-swap)
 meta/event_id_counter              event id block counter (compare-and-swap)
+snapshots/, kv/                    as above
 ```
 
 ## Running the experiments
@@ -87,9 +134,17 @@ export STORAGE_EMULATOR_HOST=http://127.0.0.1:4443
 #   unset STORAGE_EMULATOR_HOST; export DAGSTER_GCS_TEST_BUCKET=<bucket>
 
 uv run python experiments/precondition_probe.py  # preconditions, contention and rate limits
-uv run python experiments/bench_runs.py          # experiment 2: get_runs cost at 10/100/1000 runs
-uv run python experiments/stress_event_ids.py    # experiment 3: event id schemes under concurrency
-uv run python examples/two_assets/smoke.py       # end-to-end materialization, both executors
+uv run python experiments/bench_runs.py          # experiment 2: get_runs cost at 10/100/1000 runs (v1)
+uv run python experiments/stress_event_ids.py    # experiment 3: event id schemes under concurrency (v1)
+uv run python experiments/generation_order.py    # v2 A: segment generations as an event cursor
+uv run python experiments/bench_v2.py            # v2 B and C: read and write costs, v1 against v2
+uv run python experiments/crash_test.py          # v2 D: kill -9 and SIGTERM mid-run
+uv run python examples/two_assets/smoke.py       # v2 F: end-to-end materialization, both executors
+uv run python experiments/webserver_walk.py      # v2 G: read-only webserver queried through GraphQL
+
+# Suites with the old layout, or v2 flushing before reads:
+LAYOUT=v1 uv run pytest -n 8
+READ_MODE=flush uv run pytest -n 8
 ```
 
 ## License
