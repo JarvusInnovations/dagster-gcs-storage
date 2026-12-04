@@ -184,8 +184,9 @@ ids are dense, consecutive small integers, which neither time nor runseq gives:
 | SQL alembic revision expected | 1 | `test_alembic_stamp` |
 
 24 event log tests are skipped; the suite skips them on its own capability flags
-(`can_wipe_asset_partitions`, `can_write_cached_status` and `can_set_concurrency_defaults` set
-False here, plus sqlite- and asset-partitions-table-specific tests).
+(`can_wipe_asset_partitions` and `can_write_cached_status` set False here; upstream's own default
+of False for `can_set_concurrency_defaults` and `has_asset_partitions_table`; plus tests specific
+to sqlite or to other storages).
 
 ### Stubs in GCSEventLogStorage
 
@@ -244,7 +245,7 @@ the source tree at tag 1.13.31).
 | place | assumption | effect here |
 | --- | --- | --- |
 | `_core/executor/multiprocess.py:78`, `:100` | each step worker opens its own instance from the ref and writes its events directly | one run has several writers; ids are assigned before commit, so per-run order by storage id can differ from commit order (experiment 3) |
-| `_core/storage/runs/sql_run_storage.py:242` (cursor by `RunsTable.c.id`) and `RunRecord.storage_id` | runs have a dense insertion-ordered integer id | a CAS counter object (`meta/run_counter`); 16 concurrent `add_run` exhausted its 20-attempt retry budget |
+| `_core/storage/runs/sql_run_storage.py:283` (cursor by `RunsTable.c.id`) and `RunRecord.storage_id` | runs have a dense insertion-ordered integer id | a CAS counter object (`meta/run_counter`); 16 concurrent `add_run` exhausted its 20-attempt retry budget |
 | `_core/definitions/declarative_automation/automation_condition_evaluator.py:57`, `_core/execution/asset_backfill.py:1488` | `get_maximum_record_id()` is a high-water mark: every event at or below it is already visible | false for any id-before-commit scheme with concurrent writers; out of scope here (no daemon), but it would matter |
 | `_core/event_api.py` `EventLogCursor` storage-id cursors, used by `get_records_for_run` and `watch` | ids increase in commit order | same as above: a live tail can skip late events from another process |
 | `_core/storage/runs/sql_run_storage.py:669` `get_run_storage_id` | defined only on `SqlRunStorage`; `_core/telemetry.py:213` guards with `isinstance`, but the upstream suite calls it on any storage | implemented here as a create-once object |
