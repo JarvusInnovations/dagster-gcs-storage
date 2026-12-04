@@ -223,6 +223,8 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
         self._segs: dict[str, list[_Ev]] = {}
         self._latest_lock = threading.Lock()
         self._latest_pending: dict[AssetKey, list[_Ev]] = defaultdict(list)
+        # batches taken off the queue whose compare-and-swap has not finished yet
+        self._latest_inflight: dict[int, tuple[AssetKey, list[_Ev]]] = {}
         self._latest_last_write: dict[AssetKey, float] = {}
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
@@ -562,6 +564,7 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
             self._pending = []
         with self._latest_lock:
             self._latest_pending.clear()
+            self._latest_inflight.clear()
             self._latest_last_write.clear()
         super().wipe()
         self.store.delete_prefix(LATEST_PREFIX)
@@ -671,8 +674,9 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
                 and (force or now - self._latest_last_write.get(k, -1e9) >= self.latest_min_interval)
             ]
             batches = {k: self._latest_pending.pop(k) for k in due}
-        if any(True for _ in batches) and not force:
-            self._ensure_thread()
+            # Readers in this process keep seeing a batch until its write has landed.
+            for k, evs in batches.items():
+                self._latest_inflight[id(evs)] = (k, evs)
         for k, evs in batches.items():
             try:
                 self._cas_latest(k, lambda doc, evs=evs: doc if self._merge(doc, evs) else None)
@@ -682,6 +686,9 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
                 log.exception("dagster-gcs-storage: latest object update failed; will retry")
                 with self._latest_lock:
                     self._latest_pending[k] = evs + self._latest_pending.get(k, [])
+            finally:
+                with self._latest_lock:
+                    self._latest_inflight.pop(id(evs), None)
         with self._latest_lock:
             left = any(self._latest_pending.values())
         if left and not force:
@@ -692,9 +699,13 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
         pending = self._pending_evs()
         if self.read_mode == "flush":
             self._apply_latest(force=True)
-        got = self.store.read_many([latest_key(k) for k in asset_keys])
+        # Snapshot the local queue before reading: an update that lands after the snapshot is
+        # in the snapshot, one that landed before it is in the object.
         with self._latest_lock:
             queued = {k: list(v) for k, v in self._latest_pending.items() if v}
+            for k, evs in self._latest_inflight.values():
+                queued.setdefault(k, []).extend(evs)
+        got = self.store.read_many([latest_key(k) for k in asset_keys])
         out = {}
         for k in asset_keys:
             val = got.get(latest_key(k))
@@ -726,6 +737,7 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
                     keys.add(ak)
         with self._latest_lock:
             queued = [k for k, v in self._latest_pending.items() if v]
+            queued += [k for k, _ in self._latest_inflight.values()]
         local = queued + [e.asset_key for e in local_evs if e.asset_key is not None]
         if local:
             for k, doc in self._docs(list(set(local))).items():
