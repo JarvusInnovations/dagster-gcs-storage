@@ -33,7 +33,7 @@ class GCSDagsterStorage(DagsterStorage, ConfigurableClass):
         bucket: str,
         prefix: str = "",
         project: str | None = None,
-        event_id_scheme: str = "block",
+        event_id_scheme: str = "time",
         inst_data: ConfigurableClassData | None = None,
         store: BucketStore | None = None,
     ) -> None:
@@ -53,7 +53,7 @@ class GCSDagsterStorage(DagsterStorage, ConfigurableClass):
             "bucket": StringSource,
             "prefix": Field(StringSource, is_required=False, default_value=""),
             "project": Field(StringSource, is_required=False),
-            "event_id_scheme": Field(str, is_required=False, default_value="block"),
+            "event_id_scheme": Field(str, is_required=False, default_value="time"),
         }
 
     @classmethod

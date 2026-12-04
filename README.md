@@ -34,7 +34,7 @@ storage:
     config:
       bucket: my-bucket
       prefix: dagster        # optional; every object lives under this prefix
-      event_id_scheme: block # block | time | runseq (see RESULTS.md)
+      event_id_scheme: time  # time (default) | block | runseq (see RESULTS.md)
 ```
 
 The bucket is reached with Application Default Credentials. When `STORAGE_EMULATOR_HOST` is set,
