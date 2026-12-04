@@ -17,7 +17,8 @@ Measured:
                          order and are not counted.
   late segments          a segment that first appeared in a listing after the reader had already
                          seen a higher generation (globally, and within its run): a reader tailing
-                         "after cursor N" would skip it for good
+                         "after cursor N" would skip it for good. "late by" is how far (in
+                         generation microseconds, shown as ms) it was below the highest seen
   generation vs clock    generation minus the writer's wall clock (microseconds) at write start
                          and end: where in the request the generation is taken
   events/s, requests/event
@@ -103,6 +104,7 @@ def _run_case(prefix: str, scenario: str) -> dict:
     store.requests.reset()
     seen: dict[str, int] = {}
     late_g = late_r = polls = 0
+    late_by_ms: list[float] = []  # how far below the highest generation already seen
     gmax = -1
     rmax: dict[str, int] = defaultdict(lambda: -1)
     with mp.get_context("spawn").Pool(WRITERS) as pool:
@@ -118,6 +120,7 @@ def _run_case(prefix: str, scenario: str) -> dict:
                 run_dir = o.key.split("/")[-2]
                 if o.generation < gmax:
                     late_g += 1
+                    late_by_ms.append((gmax - o.generation) / 1000)
                 if o.generation < rmax[run_dir]:
                     late_r += 1
             for o in fresh:  # a poll is one listing: raise the cursors after the whole page
@@ -160,6 +163,7 @@ def _run_case(prefix: str, scenario: str) -> dict:
         "hb_violations": violations,
         "late_global": late_g,
         "late_run": late_r,
+        "late_by_ms": [round(x, 1) for x in late_by_ms],
         "polls": polls,
         "gen_minus_start_ms": statistics.median(off_start) / 1000,
         "gen_minus_end_ms": statistics.median(off_end) / 1000,
@@ -184,14 +188,15 @@ def main() -> None:
     print()
     print(
         "| scenario | segments (listed) | generation collisions | happens-before pairs | "
-        "order violations | late segments global | late segments per run | reader polls | "
+        "order violations | late segments global | late segments per run | late by (ms) | reader polls | "
         "gen in write window | gen - write start ms | gen - write end ms | events/s | requests/event |"
     )
-    print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |")
     for r in rows:
         print(
             f"| {r['scenario']} | {r['segments']} ({r['listed']}) | {r['collisions']} | {r['hb_pairs']} | "
-            f"{r['hb_violations']} | {r['late_global']} | {r['late_run']} | {r['polls']} | "
+            f"{r['hb_violations']} | {r['late_global']} | {r['late_run']} | "
+            f"{', '.join(map(str, r['late_by_ms'])) or '-'} | {r['polls']} | "
             f"{r['gen_in_window']}/{r['segments']} | {r['gen_minus_start_ms']:.1f} | "
             f"{r['gen_minus_end_ms']:.1f} | {r['events_per_s']:.0f} | {r['req_per_event']:.3f} |"
         )
