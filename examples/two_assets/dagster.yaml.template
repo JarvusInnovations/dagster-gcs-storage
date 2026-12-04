@@ -4,7 +4,7 @@ storage:
     module: dagster_gcs_storage
     class: GCSDagsterStorage
     config:
-      bucket: dagster-gcs-storage-smoke
+      bucket: {bucket}
       prefix: {prefix}
       event_id_scheme: {scheme}
 
