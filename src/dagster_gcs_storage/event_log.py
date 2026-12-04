@@ -283,7 +283,7 @@ class GCSEventLogStorage(EventLogStorage):
         ids = {self._cursor_value(i) for i in f.storage_ids} if f.storage_ids else None
         parts = set(f.asset_partitions) if f.asset_partitions else None
         out = []
-        for e in self._all_events():
+        for e in self._filter_source(after):
             if e.event_type != f.event_type:
                 continue
             if f.asset_key is not None and e.asset_key != f.asset_key:
@@ -304,6 +304,10 @@ class GCSEventLogStorage(EventLogStorage):
                 continue
             out.append(e)
         return out
+
+    def _filter_source(self, after: int | None) -> list[_Ev]:
+        """Hook: the events ``_filter`` matches against, given its mapped after-cursor."""
+        return self._all_events()
 
     def _cursor_value(self, storage_id: int | None) -> int | None:
         """Hook: map a storage id handed in by a caller (cursor, id filter) to a stored id."""
