@@ -1,0 +1,848 @@
+"""Event log, layout v2: buffered JSONL segments, generation-based ids, a "latest" object per asset.
+
+Layout under the configured prefix:
+
+    events/YYYY/MM/DD/<run dir>/<writer>-<seq>.jsonl
+        One immutable segment per flush per run, never rewritten. One line per event: the
+        serialized EventLogEntry (scheme "generation"), or ``[storage_id, entry]`` when the id
+        was assigned before the write (schemes "time" and "block"). YYYY/MM/DD is the run's
+        creation date from its ``by-id/`` pointer, so a run that spans midnight stays under one
+        date. <run dir> is the run id, or "_runless" (dated by flush) for events with no run.
+        Custom metadata ``dgs`` = {"n": lines[, "min": id, "max": id]}.
+    event-runs/<run_id>     date pointer for events of a run that has no ``by-id/`` pointer
+    assets/latest/<quoted asset key>
+        One small JSON document per asset key: the latest materialization, observation,
+        planned materialization and failed materialization overall and per partition, kept up to
+        date under compare-and-swap whenever a segment holding asset events is flushed.
+        Custom metadata ``dgs`` = {"exists": 0|1}, so a listing answers all_asset_keys.
+    assets/wipes/<quoted asset key>   wipe tombstones, as in layout v1
+
+Event ids (scheme "generation", the default): an event's storage_id is
+
+    generation(segment) * 1000 + line          line in 0..999
+
+GCS assigns the generation when the object is committed (today a microsecond timestamp, about
+1.8e15), so ids sort by segment commit, then by position in the segment. A segment holds at most
+1000 lines (longer flushes are split). The product stays below 2**63 while the generation is below
+9.22e15 (a microsecond clock reaches that in 2262), and below 2**62 (the provisional range, see
+below) until 4.6e15 (year 2116).
+
+Buffering: each process buffers events and flushes them as one segment per run when
+``flush_events`` events have accumulated, when the oldest has waited ``flush_seconds`` (a
+background thread checks), immediately for run status changes, step terminal events and asset
+materializations, observations and failed materializations, for events with no run, and on
+``dispose()`` and at interpreter exit. A buffered event has no generation yet, so reads in the
+writing process include it with a provisional id (``2**62`` + a counter), which sorts after every
+stored id. Any read that takes a storage-id cursor or id list first flushes this process's buffer
+and maps provisional ids it had handed out to the real ids. A provisional id is not stable: the
+same event reads back with its real id after the flush. ``read_mode="flush"`` instead flushes the
+buffer before any read in the writing process, so every id a reader sees is final.
+"""
+
+from __future__ import annotations
+
+import atexit
+import json
+import logging
+import os
+import random
+import threading
+import time
+import uuid
+import weakref
+from collections import defaultdict
+from collections.abc import Iterable, Mapping, Sequence
+from urllib.parse import quote, unquote
+
+from dagster._core.assets import AssetDetails
+from dagster._core.definitions.asset_key import AssetKey
+from dagster._core.event_api import EventLogCursor, EventLogRecord
+from dagster._core.events import (
+    ASSET_EVENTS,
+    EVENT_TYPE_TO_PIPELINE_RUN_STATUS,
+    DagsterEventType,
+)
+from dagster._core.events.log import EventLogEntry
+from dagster._core.storage.event_log.base import (
+    AssetEntry,
+    AssetRecord,
+    EventLogConnection,
+    PlannedMaterializationInfo,
+)
+from dagster._serdes import deserialize_value, serialize_value
+from dagster._time import get_current_datetime, get_current_timestamp
+
+from dagster_gcs_storage.bucket import BucketStore, ObjectInfo, PreconditionFailed
+from dagster_gcs_storage.event_log import (
+    EVENTS_PREFIX,
+    RUNLESS_DIR,
+    WIPES_PREFIX,
+    GCSEventLogStorage,
+    _Ev,
+)
+from dagster_gcs_storage.runs_v2 import META_KEY, RunLocator, date_path
+
+log = logging.getLogger(__name__)
+
+LINE_FACTOR = 1000
+SEGMENT_MAX_LINES = 1000
+PROVISIONAL_BASE = 1 << 62
+EVENT_RUNS_PREFIX = "event-runs/"
+LATEST_PREFIX = "assets/latest/"
+CAS_ATTEMPTS = 30
+
+#: flushed as soon as they are stored, so they are durable before the run reports success
+IMMEDIATE_TYPES = set(EVENT_TYPE_TO_PIPELINE_RUN_STATUS) | {
+    DagsterEventType.STEP_SUCCESS,
+    DagsterEventType.STEP_FAILURE,
+    DagsterEventType.STEP_SKIPPED,
+    DagsterEventType.STEP_UP_FOR_RETRY,
+    DagsterEventType.ASSET_MATERIALIZATION,
+    DagsterEventType.ASSET_OBSERVATION,
+    DagsterEventType.ASSET_FAILED_TO_MATERIALIZE,
+}
+#: event type -> slot in the asset's latest document
+LATEST_SLOTS = {
+    DagsterEventType.ASSET_MATERIALIZATION: "mat",
+    DagsterEventType.ASSET_OBSERVATION: "obs",
+    DagsterEventType.ASSET_MATERIALIZATION_PLANNED: "planned",
+    DagsterEventType.ASSET_FAILED_TO_MATERIALIZE: "failed",
+}
+FULL_ENTRY_SLOTS = {"mat", "obs", "failed"}
+TAGGED_SLOTS = {"mat", "obs"}
+
+
+def generation_id(generation: int, line: int) -> int:
+    return generation * LINE_FACTOR + line
+
+
+def split_id(storage_id: int) -> tuple[int, int]:
+    """(generation, line) of a generation-scheme storage id."""
+    return divmod(storage_id, LINE_FACTOR)
+
+
+def latest_key(asset_key: AssetKey) -> str:
+    return LATEST_PREFIX + quote(asset_key.to_string(), safe="")
+
+
+def _new_doc(asset_key: AssetKey) -> dict:
+    return {
+        "key": asset_key.to_string(),
+        "wiped_at": None,
+        "first": None,
+        "last_run": None,
+        "top": {},
+        "parts": {s: {} for s in LATEST_SLOTS.values()},
+    }
+
+
+def _exists(doc: dict) -> bool:
+    return any(s in doc["top"] for s in ("mat", "obs", "planned"))
+
+
+_live: weakref.WeakSet = weakref.WeakSet()
+
+
+@atexit.register
+def _flush_all_at_exit() -> None:
+    for storage in list(_live):
+        try:
+            storage.flush(final=True)
+        except Exception:  # never let exit hooks raise
+            log.exception("dagster-gcs-storage: flush at exit failed")
+
+
+class GCSEventLogStorageV2(GCSEventLogStorage):
+    """Event log, layout v2 (see module docstring)."""
+
+    def __init__(
+        self,
+        store: BucketStore,
+        id_scheme: str = "generation",
+        block_size: int = 100,
+        flush_events: int = 50,
+        flush_seconds: float = 2.0,
+        latest_min_interval: float = 1.0,
+        locator: RunLocator | None = None,
+        read_mode: str = "buffer",
+    ) -> None:
+        if id_scheme not in ("generation", "time", "block"):
+            raise ValueError(f"event_id_scheme {id_scheme!r} is not supported by layout v2")
+        super().__init__(store, id_scheme="time" if id_scheme == "generation" else id_scheme,
+                         block_size=block_size)
+        if read_mode not in ("buffer", "flush"):
+            raise ValueError(f"read_mode must be buffer or flush, not {read_mode!r}")
+        self.read_mode = read_mode
+        self.id_scheme = id_scheme
+        self.allocator = None if id_scheme == "generation" else self.allocator  # type: ignore[assignment]
+        self.locator = locator or RunLocator(store)
+        self.flush_events = max(1, min(flush_events, SEGMENT_MAX_LINES))
+        self.flush_seconds = flush_seconds
+        self.latest_min_interval = latest_min_interval
+        self.segments_written = 0
+        self.latest_writes = 0
+        self.latest_conflicts = 0
+
+        self._buf_lock = threading.Lock()
+        self._flush_lock = threading.RLock()
+        self._pending: list[tuple[EventLogEntry, int]] = []  # (entry, provisional or real id)
+        self._pending_pid = os.getpid()
+        self._oldest_pending = 0.0
+        self._prov_next = PROVISIONAL_BASE
+        self._prov_map: dict[int, int] = {}
+        self._writer = ""
+        self._seq = 0
+        self._dates: dict[str, str] = {}
+        self._segs: dict[str, list[_Ev]] = {}
+        self._latest_lock = threading.Lock()
+        self._latest_pending: dict[AssetKey, list[_Ev]] = defaultdict(list)
+        self._latest_last_write: dict[AssetKey, float] = {}
+        self._thread: threading.Thread | None = None
+        self._stop = threading.Event()
+        _live.add(self)
+
+    # ---- dates and object names ---------------------------------------------------------
+
+    def _writer_id(self) -> str:
+        pid = os.getpid()
+        if not self._writer.startswith(f"{pid}-"):
+            self._writer, self._seq = f"{pid}-{uuid.uuid4().hex[:8]}", 0
+        return self._writer
+
+    def _date_for_write(self, run_id: str) -> str:
+        if not run_id:
+            return date_path(get_current_datetime())
+        if run_id in self._dates:
+            return self._dates[run_id]
+        found = self.locator.locate(run_id)
+        if found:
+            date = found[0]
+        else:
+            key = EVENT_RUNS_PREFIX + run_id
+            got = self.store.read(key)
+            if got is None:
+                date = date_path(get_current_datetime())
+                try:
+                    self.store.write(key, date.encode(), if_generation_match=0)
+                except PreconditionFailed:
+                    got = self.store.read(key)
+            if got is not None:
+                date = got[0].decode()
+        self._dates[run_id] = date
+        return date
+
+    def _run_prefixes(self, run_id: str) -> list[str]:
+        """Prefixes that can hold this run's segments."""
+        out = []
+        found = self.locator.locate(run_id)
+        if found:
+            out.append(f"{EVENTS_PREFIX}{found[0]}/{run_id}/")
+        if run_id in self._dates:
+            out.append(f"{EVENTS_PREFIX}{self._dates[run_id]}/{run_id}/")
+        return list(dict.fromkeys(out))
+
+    def _event_runs_prefix(self, run_id: str) -> str | None:
+        got = self.store.read(EVENT_RUNS_PREFIX + run_id)
+        return f"{EVENTS_PREFIX}{got[0].decode()}/{run_id}/" if got else None
+
+    # ---- segments -----------------------------------------------------------------------
+
+    @staticmethod
+    def _seg_meta(o: ObjectInfo) -> dict:
+        raw = (o.metadata or {}).get(META_KEY)
+        return json.loads(raw) if raw else {}
+
+    def _seg_bounds(self, o: ObjectInfo) -> tuple[int, int]:
+        m = self._seg_meta(o)
+        if "min" in m:
+            return m["min"], m["max"]
+        n = m.get("n", SEGMENT_MAX_LINES)
+        return generation_id(o.generation, 0), generation_id(o.generation, n - 1)
+
+    def _list_segments(self, prefix: str) -> list[ObjectInfo]:
+        return [o for o in self.store.list(prefix) if o.key.endswith(".jsonl")]
+
+    def _load_segments(self, infos: Sequence[ObjectInfo]) -> list[_Ev]:
+        missing = [o for o in infos if o.key not in self._segs]
+        gens = {o.key: o.generation for o in missing}
+        for key, val in self.store.read_many([o.key for o in missing]).items():
+            if val is None:
+                continue
+            data, gen = val
+            evs = []
+            for i, line in enumerate(data.decode().splitlines()):
+                if line.startswith("["):
+                    sid, s = json.loads(line)
+                else:
+                    sid, s = generation_id(gens.get(key, gen), i), line
+                evs.append(_Ev(sid, deserialize_value(s, EventLogEntry)))
+            self._segs[key] = evs
+        return [e for o in infos if o.key in self._segs for e in self._segs[o.key]]
+
+    def _pending_evs(self, run_id: str | None = None) -> list[_Ev]:
+        if self.read_mode == "flush":
+            with self._buf_lock:
+                any_pending = bool(self._pending) and self._pending_pid == os.getpid()
+            if any_pending:
+                self.flush()
+            return []
+        with self._buf_lock:
+            if self._pending_pid != os.getpid():
+                return []
+            return [
+                _Ev(sid, e) for e, sid in self._pending if run_id is None or e.run_id == run_id
+            ]
+
+    def _run_events(self, run_id: str) -> list[_Ev]:
+        local = self._pending_evs(run_id)  # first: in flush mode this writes the buffer
+        if not run_id:
+            infos = [o for o in self._list_segments(EVENTS_PREFIX) if f"/{RUNLESS_DIR}/" in o.key]
+        else:
+            infos = [o for p in self._run_prefixes(run_id) for o in self._list_segments(p)]
+            if not infos:
+                extra = self._event_runs_prefix(run_id)
+                if extra:
+                    infos = self._list_segments(extra)
+        out = self._load_segments(infos) + local
+        out.sort(key=lambda e: e.storage_id)
+        return out
+
+    def _all_events(self, after: int | None = None) -> list[_Ev]:
+        local = self._pending_evs()
+        infos = self._list_segments(EVENTS_PREFIX)
+        if after is not None:
+            infos = [o for o in infos if self._seg_bounds(o)[1] > after]
+        out = self._load_segments(infos) + local
+        if after is not None:
+            out = [e for e in out if e.storage_id > after]
+        out.sort(key=lambda e: e.storage_id)
+        return out
+
+    # ---- writes -------------------------------------------------------------------------
+
+    def store_event(self, event: EventLogEntry) -> None:
+        self.store_event_batch([event])
+
+    def store_event_batch(self, events: Sequence[EventLogEntry]) -> None:
+        if not events:
+            return
+        immediate = False
+        with self._buf_lock:
+            if self._pending_pid != os.getpid():  # forked: the parent flushes its own buffer
+                self._pending, self._pending_pid = [], os.getpid()
+            for e in events:
+                if self.allocator is not None:
+                    sid = self.allocator.allocate(e.run_id, 1)[0]
+                else:
+                    sid = self._prov_next
+                    self._prov_next += 1
+                if not self._pending:
+                    self._oldest_pending = time.monotonic()
+                self._pending.append((e, sid))
+                et = e.dagster_event.event_type if e.dagster_event else None
+                if not e.run_id or et in IMMEDIATE_TYPES:
+                    immediate = True
+            full = len(self._pending) >= self.flush_events
+        if immediate or full:
+            self.flush()
+        else:
+            self._ensure_thread()
+
+    def flush(self, final: bool = False) -> int:
+        """Write everything buffered in this process. Returns the number of segments written."""
+        with self._flush_lock:
+            with self._buf_lock:
+                if self._pending_pid != os.getpid():
+                    self._pending, self._pending_pid = [], os.getpid()
+                take, self._pending = self._pending, []
+            written = 0
+            asset_evs: list[_Ev] = []
+            by_run: dict[str, list[tuple[EventLogEntry, int]]] = {}
+            for e, sid in take:
+                by_run.setdefault(e.run_id, []).append((e, sid))
+            done = 0
+            try:
+                for run_id, items in by_run.items():
+                    for start in range(0, len(items), SEGMENT_MAX_LINES):
+                        chunk = items[start : start + SEGMENT_MAX_LINES]
+                        evs = self._write_segment(run_id, chunk)
+                        written += 1
+                        done += len(chunk)
+                        asset_evs.extend(e for e in evs if e.asset_key is not None)
+            except Exception:
+                # Put back what was not written, ahead of anything buffered meanwhile.
+                written_set = done
+                rest = [x for items in by_run.values() for x in items][written_set:]
+                with self._buf_lock:
+                    self._pending = rest + self._pending
+                    self._oldest_pending = time.monotonic()
+                raise
+            if asset_evs:
+                self._queue_latest(asset_evs, force=final)
+            if final:
+                self._apply_latest(force=True)
+            return written
+
+    def _write_segment(self, run_id: str, chunk: list[tuple[EventLogEntry, int]]) -> list[_Ev]:
+        date = self._date_for_write(run_id)
+        explicit = self.allocator is not None
+        lines = [
+            json.dumps([sid, serialize_value(e)]) if explicit else serialize_value(e)
+            for e, sid in chunk
+        ]
+        meta: dict = {"n": len(lines)}
+        if explicit:
+            meta["min"] = min(sid for _, sid in chunk)
+            meta["max"] = max(sid for _, sid in chunk)
+        body = ("\n".join(lines) + "\n").encode()
+        for _ in range(5):
+            self._seq += 1
+            key = f"{EVENTS_PREFIX}{date}/{run_id or RUNLESS_DIR}/{self._writer_id()}-{self._seq:08d}.jsonl"
+            try:
+                gen = self.store.write(
+                    key, body, if_generation_match=0,
+                    metadata={META_KEY: json.dumps(meta, separators=(",", ":"))},
+                )
+                break
+            except PreconditionFailed:
+                self._writer = ""  # name taken (pid reuse): new writer id
+        else:
+            raise RuntimeError("could not find a free segment name")
+        self.segments_written += 1
+        evs = []
+        for i, (e, sid) in enumerate(chunk):
+            real = sid if explicit else generation_id(gen, i)
+            if not explicit:
+                self._prov_map[sid] = real
+            evs.append(_Ev(real, e))
+        self._segs[key] = evs
+        return evs
+
+    # ---- background flusher -------------------------------------------------------------
+
+    def _ensure_thread(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop.clear()
+        ref = weakref.ref(self)
+        tick = max(0.05, min(self.flush_seconds, self.latest_min_interval) / 2)
+        stop = self._stop
+
+        def loop() -> None:
+            while not stop.wait(tick):
+                me = ref()
+                if me is None:
+                    return
+                try:
+                    me._tick()
+                except Exception:
+                    log.exception("dagster-gcs-storage: background flush failed")
+                del me
+
+        self._thread = threading.Thread(target=loop, name="gcs-event-flush", daemon=True)
+        self._thread.start()
+
+    def _tick(self) -> None:
+        with self._buf_lock:
+            due = bool(self._pending) and (
+                time.monotonic() - self._oldest_pending >= self.flush_seconds
+            )
+        if due:
+            self.flush()
+        self._apply_latest(force=False)
+
+    def dispose(self) -> None:
+        try:
+            self.flush(final=True)
+        finally:
+            self._stop.set()
+            super().dispose()
+
+    # ---- cursors ------------------------------------------------------------------------
+
+    def _settle(self) -> None:
+        """Before a cursor read: write this process's buffer so every id it sees is real."""
+        if self.allocator is None and self._pending_evs():
+            self.flush()
+
+    def _cursor_value(self, storage_id: int | None) -> int | None:
+        if storage_id is None or storage_id < PROVISIONAL_BASE or self.allocator is not None:
+            return storage_id
+        self._settle()
+        return self._prov_map.get(storage_id, storage_id)
+
+    def get_records_for_run(
+        self, run_id, cursor=None, of_type=None, limit=None, ascending=True
+    ) -> EventLogConnection:
+        if cursor is not None:
+            c = EventLogCursor.parse(cursor)
+            if c.is_id_cursor():
+                self._settle()
+                cursor = EventLogCursor.from_storage_id(
+                    self._cursor_value(c.storage_id())  # type: ignore[arg-type]
+                ).to_string()
+        return super().get_records_for_run(run_id, cursor, of_type, limit, ascending)
+
+    def _filter(self, f):
+        if f.after_cursor is not None or f.before_cursor is not None or f.storage_ids:
+            self._settle()
+        return super()._filter(f)
+
+    def get_logs_for_all_runs_by_log_id(self, after_cursor=-1, dagster_event_type=None, limit=None):
+        self._settle()
+        after = self._cursor_value(after_cursor)
+        types = (
+            {dagster_event_type}
+            if isinstance(dagster_event_type, DagsterEventType)
+            else (set(dagster_event_type) if dagster_event_type else None)
+        )
+        out = {}
+        for e in self._all_events(after=after):
+            if types and e.event_type not in types:
+                continue
+            out[e.storage_id] = e.entry
+            if limit and len(out) >= limit:
+                break
+        return out
+
+    def get_maximum_record_id(self) -> int | None:
+        self._settle()
+        bounds = [self._seg_bounds(o)[1] for o in self._list_segments(EVENTS_PREFIX)]
+        return max(bounds, default=None)
+
+    # ---- deletes ------------------------------------------------------------------------
+
+    def delete_events(self, run_id: str) -> None:
+        with self._buf_lock:
+            self._pending = [(e, s) for e, s in self._pending if e.run_id != run_id]
+        prefixes = self._run_prefixes(run_id) if run_id else []
+        extra = self._event_runs_prefix(run_id) if run_id else None
+        if extra:
+            prefixes.append(extra)
+        if not run_id:
+            for o in self._list_segments(EVENTS_PREFIX):
+                if f"/{RUNLESS_DIR}/" in o.key:
+                    self.store.delete(o.key)
+        for p in dict.fromkeys(prefixes):
+            self.store.delete_prefix(p)
+            for k in [k for k in self._segs if k.startswith(p)]:
+                del self._segs[k]
+
+    def wipe(self) -> None:
+        with self._buf_lock:
+            self._pending = []
+        with self._latest_lock:
+            self._latest_pending.clear()
+            self._latest_last_write.clear()
+        super().wipe()
+        self.store.delete_prefix(LATEST_PREFIX)
+        self.store.delete_prefix(EVENT_RUNS_PREFIX)
+        self._segs.clear()
+        self._dates.clear()
+        self._prov_map.clear()
+
+    def wipe_asset(self, asset_key: AssetKey) -> None:
+        ts = get_current_timestamp()
+        self.store.write(
+            WIPES_PREFIX + quote(asset_key.to_string(), safe=""),
+            json.dumps({"last_wipe_timestamp": ts}).encode(),
+        )
+        with self._latest_lock:
+            self._latest_pending.pop(asset_key, None)
+
+        def reset(doc: dict) -> dict:
+            new = _new_doc(asset_key)
+            new["wiped_at"] = ts
+            return new
+
+        self._cas_latest(asset_key, reset)
+
+    # ---- latest object per asset --------------------------------------------------------
+
+    def _indexed_tags_of(self, e: _Ev) -> dict[str, str]:
+        return self._indexed_tags(e)
+
+    def _merge(self, doc: dict, evs: Iterable[_Ev]) -> bool:
+        """Fold events into a latest document. Returns whether anything changed."""
+        changed = False
+        wiped_at = doc.get("wiped_at")
+        for e in evs:
+            if e.event_type not in ASSET_EVENTS:
+                continue
+            if wiped_at is not None and e.entry.timestamp <= wiped_at:
+                continue
+            if doc["first"] is None or e.storage_id < doc["first"]:
+                doc["first"], changed = e.storage_id, True
+            slot = LATEST_SLOTS.get(e.event_type)  # type: ignore[arg-type]
+            if slot is None:
+                continue
+            item = {"id": e.storage_id, "run": e.run_id, "ts": e.entry.timestamp}
+            if slot in TAGGED_SLOTS:
+                item["tags"] = self._indexed_tags_of(e)
+            cur = doc["top"].get(slot)
+            if cur is None or cur["id"] < e.storage_id:
+                top = dict(item)
+                if slot in FULL_ENTRY_SLOTS:
+                    top["entry"] = serialize_value(e.entry)
+                doc["top"][slot] = top
+                changed = True
+            if slot in ("mat", "planned"):
+                lr = doc.get("last_run")
+                if lr is None or lr["id"] < e.storage_id:
+                    doc["last_run"] = {"id": e.storage_id, "run": e.run_id}
+                    changed = True
+            if e.partition is not None:
+                parts = doc["parts"][slot]
+                pc = parts.get(e.partition)
+                if pc is None or pc["id"] < e.storage_id:
+                    parts[e.partition] = item
+                    changed = True
+        return changed
+
+    def _cas_latest(self, asset_key: AssetKey, fn) -> None:
+        """Read-modify-write the asset's latest document. ``fn(doc) -> doc | None`` (None: no
+        change). Retries lost races (412); rate limits (429) are retried by the store."""
+        key = latest_key(asset_key)
+        for attempt in range(CAS_ATTEMPTS):
+            got = self.store.read(key)
+            doc, gen = (json.loads(got[0]), got[1]) if got else (_new_doc(asset_key), 0)
+            new = fn(doc)
+            if new is None:
+                return
+            try:
+                self.store.write(
+                    key,
+                    json.dumps(new, separators=(",", ":")).encode(),
+                    if_generation_match=gen,
+                    metadata={META_KEY: json.dumps({"exists": int(_exists(new))})},
+                )
+                self.latest_writes += 1
+                return
+            except PreconditionFailed:
+                self.latest_conflicts += 1
+                time.sleep(min(1.0, 0.01 * (2**attempt)) * random.random())
+        raise RuntimeError(f"latest object for {asset_key.to_user_string()}: CAS failed")
+
+    def _queue_latest(self, evs: list[_Ev], force: bool) -> None:
+        with self._latest_lock:
+            for e in evs:
+                self._latest_pending[e.asset_key].append(e)  # type: ignore[index]
+        self._apply_latest(force=force)
+
+    def _apply_latest(self, force: bool) -> None:
+        """Write queued latest-document updates. A key written by this process less than
+        ``latest_min_interval`` ago waits for the background thread (bursts on one asset are
+        coalesced into about one write per second, the per-object rate GCS sustains)."""
+        now = time.monotonic()
+        with self._latest_lock:
+            due = [
+                k
+                for k, evs in self._latest_pending.items()
+                if evs
+                and (force or now - self._latest_last_write.get(k, -1e9) >= self.latest_min_interval)
+            ]
+            batches = {k: self._latest_pending.pop(k) for k in due}
+        if any(True for _ in batches) and not force:
+            self._ensure_thread()
+        for k, evs in batches.items():
+            try:
+                self._cas_latest(k, lambda doc, evs=evs: doc if self._merge(doc, evs) else None)
+                with self._latest_lock:
+                    self._latest_last_write[k] = time.monotonic()
+            except Exception:
+                log.exception("dagster-gcs-storage: latest object update failed; will retry")
+                with self._latest_lock:
+                    self._latest_pending[k] = evs + self._latest_pending.get(k, [])
+        with self._latest_lock:
+            left = any(self._latest_pending.values())
+        if left and not force:
+            self._ensure_thread()
+
+    def _docs(self, asset_keys: Sequence[AssetKey]) -> dict[AssetKey, dict]:
+        """Latest documents with this process's unwritten updates and buffered events folded in."""
+        pending = self._pending_evs()
+        if self.read_mode == "flush":
+            self._apply_latest(force=True)
+        got = self.store.read_many([latest_key(k) for k in asset_keys])
+        with self._latest_lock:
+            queued = {k: list(v) for k, v in self._latest_pending.items() if v}
+        out = {}
+        for k in asset_keys:
+            val = got.get(latest_key(k))
+            doc = json.loads(val[0]) if val else _new_doc(k)
+            extra = queued.get(k, []) + [e for e in pending if e.asset_key == k]
+            if extra:
+                self._merge(doc, extra)
+            if val or extra:
+                out[k] = doc
+        return out
+
+    def _doc(self, asset_key: AssetKey) -> dict | None:
+        return self._docs([asset_key]).get(asset_key)
+
+    @staticmethod
+    def _record(item: dict) -> EventLogRecord:
+        return EventLogRecord(
+            storage_id=item["id"], event_log_entry=deserialize_value(item["entry"], EventLogEntry)
+        )
+
+    def all_asset_keys(self) -> Sequence[AssetKey]:
+        local_evs = self._pending_evs()
+        keys = set()
+        for o in self.store.list(LATEST_PREFIX):
+            m = json.loads((o.metadata or {}).get(META_KEY, "{}"))
+            if m.get("exists"):
+                ak = AssetKey.from_db_string(unquote(o.key[len(LATEST_PREFIX) :]))
+                if ak:
+                    keys.add(ak)
+        with self._latest_lock:
+            queued = [k for k, v in self._latest_pending.items() if v]
+        local = queued + [e.asset_key for e in local_evs if e.asset_key is not None]
+        if local:
+            for k, doc in self._docs(list(set(local))).items():
+                if _exists(doc):
+                    keys.add(k)
+        return sorted(keys, key=lambda k: k.to_string())
+
+    def has_asset_key(self, asset_key: AssetKey) -> bool:
+        doc = self._doc(asset_key)
+        return bool(doc and _exists(doc))
+
+    def get_asset_records(self, asset_keys=None) -> Sequence[AssetRecord]:
+        keys = list(self.all_asset_keys()) if asset_keys is None else list(asset_keys)
+        docs = self._docs(keys)
+        wipes = self._wipe_timestamps() if any(d.get("wiped_at") for d in docs.values()) else {}
+        out = []
+        for k in keys:
+            doc = docs.get(k)
+            if doc is None or not _exists(doc):
+                continue
+            top = doc["top"]
+            planned = top.get("planned")
+            out.append(
+                AssetRecord(
+                    storage_id=doc["first"],
+                    asset_entry=AssetEntry(
+                        asset_key=k,
+                        last_materialization_record=self._record(top["mat"]) if "mat" in top else None,
+                        last_run_id=doc["last_run"]["run"] if doc.get("last_run") else None,
+                        asset_details=(
+                            AssetDetails(last_wipe_timestamp=wipes.get(k, doc["wiped_at"]))
+                            if doc.get("wiped_at")
+                            else None
+                        ),
+                        cached_status=None,
+                        last_observation_record=self._record(top["obs"]) if "obs" in top else None,
+                        last_planned_materialization_storage_id=planned["id"] if planned else None,
+                        last_planned_materialization_run_id=planned["run"] if planned else None,
+                        last_failed_to_materialize_record=(
+                            self._record(top["failed"]) if "failed" in top else None
+                        ),
+                    ),
+                )
+            )
+        return out
+
+    def get_latest_materialization_events(
+        self, asset_keys: Iterable[AssetKey]
+    ) -> Mapping[AssetKey, EventLogEntry | None]:
+        docs = self._docs(list(asset_keys))
+        return {
+            k: (self._record(d["top"]["mat"]).event_log_entry if "mat" in d["top"] else None)
+            for k, d in docs.items()
+            if _exists(d)
+        }
+
+    def _parts(self, asset_key: AssetKey, slot: str, after: int | None) -> dict[str, dict]:
+        doc = self._doc(asset_key)
+        if doc is None:
+            return {}
+        after = self._cursor_value(after)
+        return {
+            p: v for p, v in doc["parts"][slot].items() if after is None or v["id"] > after
+        }
+
+    def get_materialized_partitions(self, asset_key, before_cursor=None, after_cursor=None):
+        if before_cursor:
+            return super().get_materialized_partitions(asset_key, before_cursor, after_cursor)
+        return set(self._parts(asset_key, "mat", after_cursor or None))
+
+    def get_latest_storage_id_by_partition(
+        self, asset_key, event_type, partitions=None, after_cursor=None
+    ):
+        slot = LATEST_SLOTS.get(event_type)
+        if slot is None:
+            return super().get_latest_storage_id_by_partition(
+                asset_key, event_type, partitions, after_cursor
+            )
+        parts = self._parts(asset_key, slot, after_cursor)
+        return {
+            p: v["id"] for p, v in parts.items() if partitions is None or p in set(partitions)
+        }
+
+    def get_latest_tags_by_partition(
+        self, asset_key, event_type, tag_keys, asset_partitions=None, before_cursor=None,
+        after_cursor=None,
+    ):
+        slot = LATEST_SLOTS.get(event_type)
+        if before_cursor is not None or slot not in TAGGED_SLOTS:
+            return super().get_latest_tags_by_partition(
+                asset_key, event_type, tag_keys, asset_partitions, before_cursor, after_cursor
+            )
+        if not tag_keys or len(tag_keys) != len(self.get_asset_tags_to_index(set(tag_keys))):
+            raise ValueError("Only a limited set of tag keys are whitelisted for this query.")
+        wanted = set(asset_partitions) if asset_partitions is not None else None
+        out: dict[str, dict[str, str]] = {}
+        for p, v in self._parts(asset_key, slot, after_cursor).items():  # type: ignore[arg-type]
+            if wanted is not None and p not in wanted:
+                continue
+            tags = {k: val for k, val in (v.get("tags") or {}).items() if k in tag_keys}
+            if tags:
+                out[p] = tags
+        return out
+
+    def get_latest_asset_partition_materialization_attempts_without_materializations(
+        self, asset_key, after_storage_id=None
+    ):
+        doc = self._doc(asset_key)
+        if doc is None:
+            return {}
+        after = self._cursor_value(after_storage_id)
+        mats = doc["parts"]["mat"]
+        out = {}
+        for p, v in doc["parts"]["planned"].items():
+            if after is not None and not v["id"] > after:
+                continue
+            m = mats.get(p)
+            if m is not None and m["id"] > v["id"]:
+                continue
+            out[p] = (v["run"], v["id"])
+        return out
+
+    def get_latest_planned_materialization_info(self, asset_key, partition=None):
+        doc = self._doc(asset_key)
+        if doc is None:
+            return None
+        item = doc["parts"]["planned"].get(partition) if partition else doc["top"].get("planned")
+        if not item:
+            return None
+        return PlannedMaterializationInfo(storage_id=item["id"], run_id=item["run"])
+
+    def reindex_assets(self, print_fn=None, force=False) -> None:
+        """Rebuild every latest document from the event history (repair after a crash between
+        a segment write and its latest-object update)."""
+        self._settle()
+        wipes = self._wipe_timestamps()
+        by_key: dict[AssetKey, list[_Ev]] = defaultdict(list)
+        for e in self._all_events():
+            if e.asset_key is not None:
+                by_key[e.asset_key].append(e)
+
+        for k, evs in by_key.items():
+            def rebuild(doc: dict, k=k, evs=evs) -> dict:
+                new = _new_doc(k)
+                new["wiped_at"] = wipes.get(k)
+                self._merge(new, evs)
+                return new
+
+            self._cas_latest(k, rebuild)
