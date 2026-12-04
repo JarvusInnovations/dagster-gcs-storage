@@ -575,11 +575,12 @@ class GCSRunStorage(RunStorage):
     @stub("daemon heartbeats: no daemon in the supported model")
     def wipe_daemon_heartbeats(self) -> None: ...
 
-    @stub("backfills: not needed for the target use")
-    def get_backfills(self, filters=None, cursor=None, limit=None, status=None): ...
+    def get_backfills(self, filters=None, cursor=None, limit=None, status=None):
+        # Empty rather than raising: the UI's runs feed merges runs with backfills.
+        return []
 
-    @stub("backfills: not needed for the target use")
-    def get_backfills_count(self, filters=None) -> int: ...
+    def get_backfills_count(self, filters=None) -> int:
+        return 0
 
     def get_backfill(self, backfill_id: str):
         # None rather than raising: callers probe for a backfill tag on ordinary runs.

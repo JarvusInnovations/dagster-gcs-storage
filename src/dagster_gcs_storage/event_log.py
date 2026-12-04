@@ -685,8 +685,9 @@ class GCSEventLogStorage(EventLogStorage):
     @stub("concurrency: SUPPORTS_CONCURRENCY_LIMITS = False")
     def delete_concurrency_limit(self, concurrency_key): ...
 
-    @stub("concurrency: SUPPORTS_CONCURRENCY_LIMITS = False")
-    def get_concurrency_keys(self): ...
+    def get_concurrency_keys(self):
+        # Empty rather than raising: the UI's deployment page lists concurrency keys.
+        return set()
 
     @stub("concurrency: SUPPORTS_CONCURRENCY_LIMITS = False")
     def get_concurrency_info(self, concurrency_key): ...
