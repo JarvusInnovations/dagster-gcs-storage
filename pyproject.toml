@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "dagster==1.13.31",
+    "dagster-gcp==0.29.31",
     "google-cloud-storage>=3.17.3",
 ]
 
