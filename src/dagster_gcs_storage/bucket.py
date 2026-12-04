@@ -47,8 +47,14 @@ class RequestCounter:
 
 
 class BucketStore(ABC):
+    #: thread pool size for read_many / delete_prefix
+    read_workers = 16
+
     def __init__(self) -> None:
         self.requests = RequestCounter()
+
+    def set_read_workers(self, n: int) -> None:
+        self.read_workers = n
 
     @abstractmethod
     def read(self, key: str) -> tuple[bytes, int] | None:
@@ -74,20 +80,22 @@ class BucketStore(ABC):
     def list_dirs(self, prefix: str) -> list[str]:
         """List immediate 'sub-directories' under prefix (delimiter '/')."""
 
-    def read_many(self, keys: list[str], max_workers: int = 16) -> dict[str, tuple[bytes, int] | None]:
+    def read_many(self, keys: list[str]) -> dict[str, tuple[bytes, int] | None]:
         if not keys:
             return {}
         if len(keys) == 1:
             return {keys[0]: self.read(keys[0])}
-        with ThreadPoolExecutor(max_workers=min(max_workers, len(keys))) as pool:
+        with ThreadPoolExecutor(max_workers=min(self.read_workers, len(keys))) as pool:
             return dict(zip(keys, pool.map(self.read, keys)))
 
-    def delete_prefix(self, prefix: str) -> None:
+    def delete_prefix(self, prefix: str) -> int:
+        """Delete every object under prefix. Returns how many objects were listed."""
         keys = [o.key for o in self.list(prefix)]
         if not keys:
-            return
-        with ThreadPoolExecutor(max_workers=min(16, len(keys))) as pool:
+            return 0
+        with ThreadPoolExecutor(max_workers=min(self.read_workers, len(keys))) as pool:
             list(pool.map(self.delete, keys))
+        return len(keys)
 
 
 class GCSBucketStore(BucketStore):
