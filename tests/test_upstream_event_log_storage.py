@@ -8,6 +8,13 @@ from test_upstream_run_storage import gcs_instance
 class TestGCSEventLogStorage(TestEventLogStorage):
     __test__ = True
 
+    # Capability toggles the upstream suite offers; these match what the backend declares.
+    def can_wipe_asset_partitions(self) -> bool:
+        return False
+
+    def can_write_cached_status(self) -> bool:
+        return False
+
     @pytest.fixture(name="instance", scope="function")
     def instance(self, storage_config):
         with gcs_instance(storage_config) as instance:
