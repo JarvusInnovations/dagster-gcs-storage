@@ -8,7 +8,9 @@ implementation; it runs against real GCS or, in tests, against fake-gcs-server t
 from __future__ import annotations
 
 import os
+import random
 import threading
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -38,8 +40,10 @@ class RequestCounter:
 
     @property
     def total(self) -> int:
+        """All requests sent, including retried ones. Tallies whose name starts with ``_`` are
+        breakdowns of requests already counted, not requests of their own."""
         with self._lock:
-            return sum(self.counts.values())
+            return sum(v for k, v in self.counts.items() if not k.startswith("_"))
 
     def reset(self) -> None:
         with self._lock:
@@ -99,10 +103,16 @@ class BucketStore(ABC):
 
 
 class GCSBucketStore(BucketStore):
-    """``google-cloud-storage`` implementation.
+    """``google-cloud-storage`` implementation, for real GCS and fake-gcs-server.
 
-    Tested only against fake-gcs-server. Not yet exercised against a real GCS bucket.
+    Real GCS limits writes to one object name to about one per second, with a short burst
+    allowance, and answers a write over the limit with HTTP 429. A 429 means the write was not
+    applied, so ``write`` retries it with exponential backoff (up to ``RATE_LIMIT_ATTEMPTS``).
+    Other write errors are not retried: a retried conditional write that had in fact been
+    applied would come back as a spurious 412.
     """
+
+    RATE_LIMIT_ATTEMPTS = 12
 
     def __init__(self, bucket: str, prefix: str = "", project: str | None = None) -> None:
         super().__init__()
@@ -139,20 +149,30 @@ class GCSBucketStore(BucketStore):
 
     def write(self, key: str, data: bytes, if_generation_match: int | None = None) -> int:
         from google.api_core.exceptions import PreconditionFailed as GPreconditionFailed
+        from google.api_core.exceptions import TooManyRequests
 
         blob = self._bucket.blob(self._full(key))
-        self.requests.add("write")
-        try:
-            # retry=None: a retried conditional write could double-apply or spuriously 412.
-            blob.upload_from_string(
-                data,
-                content_type="application/octet-stream",
-                if_generation_match=if_generation_match,
-                retry=None,
-            )
-        except GPreconditionFailed as e:
-            raise PreconditionFailed(key) from e
-        return int(blob.generation)
+        for attempt in range(self.RATE_LIMIT_ATTEMPTS):
+            self.requests.add("write")
+            try:
+                # retry=None: the library's own retry would also retry 5xx, where a conditional
+                # write may have been applied (double-apply, or a spurious 412).
+                blob.upload_from_string(
+                    data,
+                    content_type="application/octet-stream",
+                    if_generation_match=if_generation_match,
+                    retry=None,
+                )
+                return int(blob.generation)
+            except GPreconditionFailed as e:
+                raise PreconditionFailed(key) from e
+            except TooManyRequests:
+                # Rate limited on this object: not applied, safe to retry after a backoff.
+                self.requests.add("_write_429")  # already counted as a write
+                if attempt == self.RATE_LIMIT_ATTEMPTS - 1:
+                    raise
+                time.sleep(min(8.0, 0.25 * (2**attempt)) * (0.5 + random.random()))
+        raise AssertionError("unreachable")
 
     def delete(self, key: str) -> None:
         from google.api_core.exceptions import NotFound
