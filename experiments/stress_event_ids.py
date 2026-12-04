@@ -1,6 +1,9 @@
 """Experiment 3: compare event storage_id schemes under concurrent multi-process writers.
 
     STORAGE_EMULATOR_HOST=http://127.0.0.1:4443 uv run python experiments/stress_event_ids.py
+    DAGSTER_GCS_TEST_BUCKET=<bucket> uv run python experiments/stress_event_ids.py
+
+Every case writes under a fresh key prefix that is deleted when the case ends.
 
 For each scheme and scenario, WRITERS spawned processes (as Dagster's multiprocess executor
 spawns step workers) each store EVENTS events one store_event call at a time, with a small
@@ -34,18 +37,18 @@ from collections import defaultdict
 
 from dagster import DagsterRun
 from dagster._core.events.log import EventLogEntry
-from google.api_core.exceptions import Conflict
-from google.auth.credentials import AnonymousCredentials
-from google.cloud import storage
 
 from dagster_gcs_storage import GCSBucketStore, PreconditionFailed
 from dagster_gcs_storage.event_log import GCSEventLogStorage
 from dagster_gcs_storage.runs import GCSRunStorage
+from dagster_gcs_storage.testing import bucket_for, delete_prefix, session_prefix, target_name
 
-BUCKET = "dagster-gcs-storage-bench"
+BUCKET = bucket_for("dagster-gcs-storage-bench")
 WRITERS = 6
 EVENTS = 60
-SCHEMES = [("block", 100), ("block", 1), ("time", None), ("runseq", None)]
+_ALL_SCHEMES = {"block100": ("block", 100), "block1": ("block", 1), "time": ("time", None), "runseq": ("runseq", None)}
+# SCHEMES=block100,time picks a subset
+SCHEMES = [_ALL_SCHEMES[s] for s in os.environ.get("SCHEMES", "block100,block1,time,runseq").split(",")]
 # 1 = measure the raw schemes; 5 = the storage's default retry on a rejected create-only write
 WRITE_ATTEMPTS = int(os.environ.get("WRITE_ATTEMPTS", "5"))
 
@@ -59,7 +62,8 @@ def writer(args):
     rng = random.Random(w)
     while time.time() < start_at:
         time.sleep(0.001)
-    commits, rejected = {}, 0
+    commits, rejected, failed = {}, 0, []
+    t_first = time.time()
     for i in range(EVENTS):
         entry = EventLogEntry(
             error_info=None, level=logging.INFO, user_message=f"w{w}-{i}", run_id=run_id,
@@ -70,8 +74,11 @@ def writer(args):
             commits[f"w{w}-{i}"] = time.time()
         except PreconditionFailed:
             rejected += 1  # gave up after WRITE_ATTEMPTS: the event is lost
+        except Exception as e:  # anything else (e.g. a rate limit or an exhausted CAS budget)
+            failed.append(f"{type(e).__name__}: {str(e)[:120]}")
         time.sleep(rng.random() * 0.005)
-    return commits, rejected, log.id_conflicts, store.requests.total
+    elapsed = time.time() - t_first
+    return commits, rejected, log.id_conflicts, store.requests.total, failed, elapsed, dict(store.requests.counts)
 
 
 def key_id(key: str) -> tuple[str, int]:
@@ -79,8 +86,15 @@ def key_id(key: str) -> tuple[str, int]:
     return run_dir, int(name.split(".")[0])
 
 
-def run_case(scheme, block_size, scenario):
-    prefix = f"stress/{uuid.uuid4().hex}"
+def run_case(base, scheme, block_size, scenario):
+    prefix = f"{base}/{uuid.uuid4().hex[:8]}"
+    try:
+        return _run_case(prefix, scheme, block_size, scenario)
+    finally:
+        delete_prefix(BUCKET, prefix)
+
+
+def _run_case(prefix, scheme, block_size, scenario):
     store = GCSBucketStore(BUCKET, prefix)
     runs = GCSRunStorage(store)
     run_ids = [str(uuid.uuid4()) for _ in range(1 if scenario == "same_run" else WRITERS)]
@@ -119,12 +133,18 @@ def run_case(scheme, block_size, scenario):
                 break
         results = async_res.get()
 
-    commits, lost, rejected, reqs = {}, 0, 0, 0
-    for c, lo, r, q in results:
+    commits, lost, rejected, reqs, errors, durations = {}, 0, 0, 0, [], []
+    ops: dict[str, int] = defaultdict(int)
+    for c, lo, r, q, f, d, counts in results:
         commits.update(c)
         lost += lo
         rejected += r
         reqs += q
+        errors += f
+        durations.append(d)
+        for k, v in counts.items():
+            ops[k] += v
+    lost += len(errors)
 
     # map message -> (run, id) by reading the final log
     reader = GCSEventLogStorage(GCSBucketStore(BUCKET, prefix))
@@ -165,31 +185,39 @@ def run_case(scheme, block_size, scenario):
         "r_skips": r_skips,
         "polls": polls,
         "req_per_event": reqs / max(1, WRITERS * EVENTS),
+        "events_per_s": len(commits) / max(durations),
+        "writer_seconds": max(durations),
+        "ops": dict(ops),
+        "errors": sorted(set(errors))[:5],
+        "n_errors": len(errors),
+        "reader_requests": store.requests.total,
     }
 
 
 def main():
-    try:
-        storage.Client(project="emulator", credentials=AnonymousCredentials()).create_bucket(BUCKET)
-    except Conflict:
-        pass
+    base = session_prefix("stress")
+    print(f"target: {target_name()}  prefix={base}", flush=True)
     rows = []
     for scheme, bs in SCHEMES:
         for scenario in ("same_run", "different_runs"):
-            r = run_case(scheme, bs, scenario)
+            r = run_case(base, scheme, bs, scenario)
             rows.append(r)
             print(r, flush=True)  # noqa: T201
     print()
     print(f"{WRITERS} writer processes x {EVENTS} store_event calls each ({WRITERS * EVENTS} events), write_attempts={WRITE_ATTEMPTS}.")
     print()
-    print("| scheme | scenario | stored / attempted | id collisions (rejected writes + duplicate ids) | out-of-order global | out-of-order within run | cursor skips global | cursor skips per run | bucket requests per event |")
-    print("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    print("| scheme | scenario | stored / attempted | id collisions (rejected writes + duplicate ids) | out-of-order global | out-of-order within run | cursor skips global | cursor skips per run | bucket requests per event | events/s |")
+    print("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     for r in rows:
         print(
             f"| {r['scheme']} | {r['scenario']} | {r['written']} / {r['attempted']} | "
             f"{r['collisions']} ({r['rejected']} + {r['dup_ids']}) | {r['g_ooo']} | {r['r_ooo']} | "
-            f"{r['g_skips']} | {r['r_skips']} | {r['req_per_event']:.2f} |"
+            f"{r['g_skips']} | {r['r_skips']} | {r['req_per_event']:.2f} | {r['events_per_s']:.1f} |"
         )
+    for r in rows:
+        if r["n_errors"]:
+            print(f"{r['scheme']} {r['scenario']}: {r['n_errors']} events failed: {r['errors']}")
+    print(f"total cleanup prefix: {base}/ (each case deleted its own sub-prefix)")
 
 
 if __name__ == "__main__":
