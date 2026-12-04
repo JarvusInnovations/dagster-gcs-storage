@@ -22,6 +22,9 @@ def gcs_instance(storage_config):
 class TestGCSRunStorage(TestRunStorage):
     __test__ = True
 
+    def supports_add_historical_run(self) -> bool:
+        return True
+
     @pytest.fixture(name="instance", scope="function")
     def instance(self, storage_config):
         with gcs_instance(storage_config) as instance:
