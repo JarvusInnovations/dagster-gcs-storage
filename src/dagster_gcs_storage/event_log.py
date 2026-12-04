@@ -227,7 +227,8 @@ class GCSEventLogStorage(EventLogStorage):
         self.store.delete_prefix(WIPES_PREFIX)
         self.store.delete_prefix("meta/run_ordinals/")
         self.store.delete("meta/event_id_counter")
-        self.allocator.reset()
+        if self.allocator is not None:
+            self.allocator.reset()
         with self._cache_lock:
             self._cache.clear()
 
@@ -277,8 +278,9 @@ class GCSEventLogStorage(EventLogStorage):
 
     def _filter(self, f: EventRecordsFilter) -> list[_Ev]:
         wipe_ts = self._wipe_timestamps().get(f.asset_key) if f.asset_key is not None else None
-        after, before = _cursor_id(f.after_cursor), _cursor_id(f.before_cursor)
-        ids = set(f.storage_ids) if f.storage_ids else None
+        after = self._cursor_value(_cursor_id(f.after_cursor))
+        before = self._cursor_value(_cursor_id(f.before_cursor))
+        ids = {self._cursor_value(i) for i in f.storage_ids} if f.storage_ids else None
         parts = set(f.asset_partitions) if f.asset_partitions else None
         out = []
         for e in self._all_events():
@@ -302,6 +304,10 @@ class GCSEventLogStorage(EventLogStorage):
                 continue
             out.append(e)
         return out
+
+    def _cursor_value(self, storage_id: int | None) -> int | None:
+        """Hook: map a storage id handed in by a caller (cursor, id filter) to a stored id."""
+        return storage_id
 
     def get_event_records(self, event_records_filter, limit=None, ascending=False):
         evs = self._filter(event_records_filter)
