@@ -8,10 +8,11 @@ us-east4, client in the US northeast, and lists what changed.
 ## Upstream suite scores
 
 Suites vendored from Dagster 1.13.31 (`tests/upstream/`). Cells are passed / failed / skipped.
-A test that errors in setup counts as failed.
+A test that errors in setup counts as failed. The schedule storage suite was added with schedule
+storage (empty cells before that).
 
-| date | stage | TestRunStorage (53 items) | TestEventLogStorage (150 items, 141 test functions) |
-| --- | --- | --- | --- |
+| date | stage | TestRunStorage (53 items) | TestEventLogStorage (150 items, 141 test functions) | TestScheduleStorage (37 items) |
+| --- | --- | --- | --- | --- |
 | 2026-12-04 | baseline (exp 1 skeleton, all methods stubbed) | 1 / 46 / 6 | 4 / 125 / 21 |
 | 2026-12-04 | after exp 2 (run storage) | 32 / 16 / 5 | 4 / 125 / 21 |
 | 2026-12-04 | after exp 3 (event log, time ids default) | 40 / 8 / 5 | 102 / 24 / 24 |
