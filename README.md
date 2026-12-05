@@ -10,7 +10,10 @@ zero between runs, where keeping a Postgres instance alive costs more than the p
 
 **Experimental.** This repository is a set of experiments, not a supported package. See
 [`experiments/RESULTS.md`](experiments/RESULTS.md) for what works, what is stubbed and what was
-measured. It has only been run against the `fake-gcs-server` emulator, never a real bucket.
+measured. Everything has been run against the `fake-gcs-server` emulator and against a real GCS
+bucket; the upstream suite scores are the same on both. On real GCS, writes to one object name
+are rate-limited to about one per second, so anything that funnels writes through a single
+object (the run counter, the `block` event id counter) is capped at that rate.
 
 ## Supported model
 
@@ -38,7 +41,11 @@ storage:
 ```
 
 The bucket is reached with Application Default Credentials. When `STORAGE_EMULATOR_HOST` is set,
-the client talks to that emulator with anonymous credentials instead.
+the client talks to that emulator with anonymous credentials instead. Writes rate-limited by GCS
+(HTTP 429) are retried with exponential backoff.
+
+Asset outputs are not Dagster storage: to keep them in the bucket too, use a GCS IO manager such
+as dagster-gcp's `GCSPickleIOManager` (the smoke example does).
 
 ## Layout in the bucket
 
@@ -54,26 +61,35 @@ meta/event_id_counter              event id block counter (compare-and-swap)
 
 ## Running the experiments
 
-Requirements: [uv](https://docs.astral.sh/uv/) and Docker.
+Requirements: [uv](https://docs.astral.sh/uv/), and Docker for the emulator.
+
+Everything runs against one of two targets, picked by environment variable:
+
+| target | set | notes |
+| --- | --- | --- |
+| fake-gcs-server emulator | `STORAGE_EMULATOR_HOST=http://127.0.0.1:4443` | default for `pytest`, which starts one in Docker if neither variable is set |
+| a real GCS bucket | `DAGSTER_GCS_TEST_BUCKET=<bucket>` (and `STORAGE_EMULATOR_HOST` unset) | Application Default Credentials; each run writes under its own key prefix (`t/`, `bench/`, `stress/`, `smoke/`, `probe/` plus a timestamp and a random suffix) and deletes it when done. The bucket itself is never created, changed or deleted |
 
 ```bash
 uv sync
 
 # Upstream Dagster storage test suites (vendored in tests/upstream/) against this backend.
-# Starts fake-gcs-server in Docker for the session unless STORAGE_EMULATOR_HOST is set,
-# and prints a per-suite passed/failed/skipped score.
+# Starts fake-gcs-server in Docker for the session unless STORAGE_EMULATOR_HOST or
+# DAGSTER_GCS_TEST_BUCKET is set, and prints a per-suite passed/failed/skipped score.
 uv run pytest -n 8
 uv run python experiments/record_score.py "label"   # append the score to RESULTS.md
 
-# The rest need an emulator running:
+# The rest need a target: an emulator ...
 docker run -d --rm --name fake-gcs -p 127.0.0.1:4443:4443 fsouza/fake-gcs-server \
   -scheme http -backend memory -port 4443 -public-host 127.0.0.1:4443
 export STORAGE_EMULATOR_HOST=http://127.0.0.1:4443
+# ... or a real bucket:
+#   unset STORAGE_EMULATOR_HOST; export DAGSTER_GCS_TEST_BUCKET=<bucket>
 
-uv run python experiments/emulator_probe.py    # does the emulator enforce preconditions?
-uv run python experiments/bench_runs.py        # experiment 2: get_runs cost at 10/100/1000 runs
-uv run python experiments/stress_event_ids.py  # experiment 3: event id schemes under concurrency
-uv run python examples/two_assets/smoke.py     # end-to-end materialization, both executors
+uv run python experiments/precondition_probe.py  # preconditions, contention and rate limits
+uv run python experiments/bench_runs.py          # experiment 2: get_runs cost at 10/100/1000 runs
+uv run python experiments/stress_event_ids.py    # experiment 3: event id schemes under concurrency
+uv run python examples/two_assets/smoke.py       # end-to-end materialization, both executors
 ```
 
 ## License

@@ -1,7 +1,14 @@
-"""Test harness: GCS emulator lifecycle, per-test bucket prefixes, per-suite scores.
+"""Test harness: bucket target, per-test bucket prefixes, per-suite scores.
 
-If STORAGE_EMULATOR_HOST is set, tests use that emulator. Otherwise the controller process
-starts fake-gcs-server in docker for the session and stops it afterwards.
+Target (see ``dagster_gcs_storage.testing``):
+
+- ``STORAGE_EMULATOR_HOST`` set: tests use that emulator.
+- ``DAGSTER_GCS_TEST_BUCKET`` set (and no emulator host): tests run against that real GCS bucket
+  with Application Default Credentials. Every test writes under
+  ``t/<session timestamp>-<random>/<uuid>/`` and deletes its prefix afterwards; the session
+  prefix is swept once more at the end.
+- Neither: the controller process starts fake-gcs-server in docker for the session and stops it
+  afterwards. This is the default.
 """
 
 from __future__ import annotations
@@ -18,7 +25,11 @@ from pathlib import Path
 
 import pytest
 
-TEST_BUCKET = "dagster-gcs-storage-test"
+from dagster_gcs_storage.testing import delete_prefix, real_bucket, session_prefix
+
+EMULATOR_BUCKET = "dagster-gcs-storage-test"
+SESSION_PREFIX_ENV = "DAGSTER_GCS_TEST_SESSION_PREFIX"
+REQUEST_LOG_ENV = "DAGSTER_GCS_TEST_REQUEST_LOG"
 SCORES_PATH = Path(__file__).resolve().parent.parent / ".pytest-scores.json"
 _container: str | None = None
 
@@ -43,7 +54,7 @@ def _wait_ready(host: str, timeout: float = 30) -> None:
 def _ensure_bucket(host: str) -> None:
     req = urllib.request.Request(
         f"{host}/storage/v1/b?project=emulator",
-        data=json.dumps({"name": TEST_BUCKET}).encode(),
+        data=json.dumps({"name": EMULATOR_BUCKET}).encode(),
         headers={"Content-Type": "application/json"},
         method="POST",
     )
@@ -54,10 +65,17 @@ def _ensure_bucket(host: str) -> None:
             raise
 
 
+def _bucket() -> str:
+    return real_bucket() or EMULATOR_BUCKET
+
+
 def pytest_configure(config):
     global _container
     if hasattr(config, "workerinput"):
         return  # xdist worker: controller already set the environment up
+    if real_bucket():
+        os.environ[SESSION_PREFIX_ENV] = session_prefix("t")
+        return
     if not os.environ.get("STORAGE_EMULATOR_HOST"):
         port = _free_port()
         _container = f"dagster-gcs-storage-test-{uuid.uuid4().hex[:8]}"
@@ -77,20 +95,38 @@ def pytest_configure(config):
 
 
 def pytest_unconfigure(config):
+    if hasattr(config, "workerinput"):
+        return
     if _container:
         subprocess.run(["docker", "stop", _container], capture_output=True)
+    if real_bucket() and os.environ.get(SESSION_PREFIX_ENV):
+        left = delete_prefix(real_bucket(), os.environ[SESSION_PREFIX_ENV])
+        print(f"\nreal GCS: swept {left} leftover objects under {os.environ[SESSION_PREFIX_ENV]}/")
 
 
 @pytest.fixture
 def storage_config():
     """Config for GCSDagsterStorage with a unique prefix per test.
 
-    EVENT_ID_SCHEME (block | time | runseq) overrides the storage's default id scheme.
+    EVENT_ID_SCHEME (block | time | runseq) overrides the storage's default id scheme. Against
+    a real bucket the test's prefix is deleted when the test ends.
     """
-    config = {"bucket": TEST_BUCKET, "prefix": f"t/{uuid.uuid4().hex}"}
+    base = os.environ.get(SESSION_PREFIX_ENV, "t")
+    config = {"bucket": _bucket(), "prefix": f"{base}/{uuid.uuid4().hex}"}
     if os.environ.get("EVENT_ID_SCHEME"):
         config["event_id_scheme"] = os.environ["EVENT_ID_SCHEME"]
-    return config
+    yield config
+    if real_bucket():
+        delete_prefix(config["bucket"], config["prefix"])
+
+
+def record_requests(instance) -> None:
+    """Append this test's bucket request count to $DAGSTER_GCS_TEST_REQUEST_LOG, if set."""
+    path = os.environ.get(REQUEST_LOG_ENV)
+    store = getattr(instance.run_storage, "store", None)
+    if path and store is not None:
+        with open(path, "a") as f:
+            f.write(json.dumps(store.requests.counts) + "\n")
 
 
 # ---- per-suite scoring -------------------------------------------------------------------

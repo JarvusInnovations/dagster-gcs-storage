@@ -2,6 +2,7 @@
 
 import dagster as dg
 import pytest
+from conftest import record_requests
 from run_storage import TestRunStorage
 
 
@@ -29,6 +30,7 @@ class TestGCSRunStorage(TestRunStorage):
     def instance(self, storage_config):
         with gcs_instance(storage_config) as instance:
             yield instance
+            record_requests(instance)
 
     @pytest.fixture(name="storage", scope="function")
     def run_storage(self, instance):
