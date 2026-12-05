@@ -1,12 +1,13 @@
 """Tick volume: what a sensor ticking every 30 s costs the schedule storage, in requests and objects.
 
-    STORAGE_EMULATOR_HOST=http://127.0.0.1:4443 uv run python experiments/tick_cost.py [days]
+    STORAGE_EMULATOR_HOST=http://127.0.0.1:4443 uv run python experiments/tick_cost.py [days] [retention days]
 
 Drives ``GCSScheduleStorage`` the way the SensorDaemon does on every tick of one sensor (read the
 latest tick, create a tick, update it to SKIPPED, write the instigator state with the new cursor,
-purge skipped ticks older than 7 days, Dagster's default retention for sensors) for ``days`` days
-of simulated 30 s ticks (default 10, so the purge has something to do; tick timestamps are
-simulated, request counts are real). One tick in 100 is a SUCCESS, which Dagster keeps forever.
+purge skipped ticks older than the retention, 7 days by default as in Dagster) for ``days`` days
+of simulated 30 s ticks (default 10, so the purge has something to do; a shorter retention
+scales the run down and the purge behaves the same; tick timestamps are simulated, request counts
+are real). One tick in 100 is a SUCCESS, which Dagster keeps forever.
 Prints the requests per tick by call and kind and the number of tick objects at the end of each
 day. Meant for the emulator: it writes far faster than one sensor would, and real GCS limits
 writes to one object to about one per second.
@@ -39,11 +40,12 @@ from dagster_gcs_storage.testing import bucket_for, delete_prefix, session_prefi
 
 TICK = 30.0
 DAY = 86400.0
-RETENTION_DAYS = 7
+RETENTION_DAYS = 7.0
 
 
 def main() -> int:
-    days = int(sys.argv[1]) if len(sys.argv) > 1 else 10
+    days = float(sys.argv[1]) if len(sys.argv) > 1 else 10
+    retention = float(sys.argv[2]) if len(sys.argv) > 2 else RETENTION_DAYS
     bucket = bucket_for("dagster-gcs-storage-ticks")
     prefix = session_prefix("ticks")
     store = GCSBucketStore(bucket, prefix)
@@ -71,7 +73,8 @@ def main() -> int:
                 per_call[name][k] += v - before.get(k, 0)
         return out
 
-    print(f"target: {target_name()}; {days} days of 30 s ticks; prefix {prefix}")
+    print(f"target: {target_name()}; {days} days of 30 s ticks, skipped ticks kept {retention} "
+          f"days; prefix {prefix}", flush=True)
     start = time.time() - days * DAY
     n = int(days * DAY / TICK)
     last_purge = -1e18
@@ -98,11 +101,11 @@ def main() -> int:
             counted(
                 "purge_ticks",
                 storage.purge_ticks,
-                oid, sel, ts - RETENTION_DAYS * DAY, [TickStatus.SKIPPED],
+                oid, sel, ts - retention * DAY, [TickStatus.SKIPPED],
             )
-        if (i + 1) % int(DAY / TICK) == 0:
+        if (i + 1) % int(DAY / TICK / 4) == 0:
             pages = [o for o in store.list(schedules.TICKS_PREFIX)]
-            print(f"  day {(i + 1) // int(DAY / TICK):2d}: {i + 1} ticks, {len(pages)} tick "
+            print(f"  day {(i + 1) * TICK / DAY:5.2f}: {i + 1} ticks, {len(pages)} tick "
                   f"objects, {sum(1 for _ in store.list(''))} objects in all", flush=True)
     elapsed = time.perf_counter() - t0
     kept = storage.get_ticks(oid, sel)
