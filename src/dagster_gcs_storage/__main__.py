@@ -16,23 +16,26 @@ import json
 import logging
 import sys
 
-from dagster_gcs_storage.compaction import DEFAULT_MIN_AGE_SECONDS
+from dagster_gcs_storage.compaction import DEFAULT_MIN_AGE_SECONDS, compact_event_log
+from dagster_gcs_storage.event_log_v2 import CLAIM_DEADLINE_SECONDS
 
 
-def _storage(args):
+def _storages(args):
+    """(event log storage, run storage, close) of the bucket to compact."""
+    from dagster_gcs_storage.event_log_v2 import GCSEventLogStorageV2
     from dagster_gcs_storage.storage import GCSDagsterStorage
 
     if args.bucket:
-        return GCSDagsterStorage(bucket=args.bucket, prefix=args.prefix or "",
-                                 project=args.project), None
+        s = GCSDagsterStorage(bucket=args.bucket, prefix=args.prefix or "", project=args.project)
+        return s.event_log_storage, s.run_storage, s.dispose
     from dagster import DagsterInstance
 
     instance = DagsterInstance.get()
-    storage = getattr(instance, "_storage", None)
-    if not isinstance(storage, GCSDagsterStorage):
-        raise SystemExit("the instance in $DAGSTER_HOME does not use GCSDagsterStorage; "
-                         "pass --bucket and --prefix")
-    return storage, instance
+    if not isinstance(instance.event_log_storage, GCSEventLogStorageV2):
+        instance.dispose()
+        raise SystemExit("the instance in $DAGSTER_HOME does not use GCSDagsterStorage with "
+                         "layout v2; pass --bucket and --prefix")
+    return instance.event_log_storage, instance.run_storage, instance.dispose
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -47,16 +50,17 @@ def main(argv: list[str] | None = None) -> int:
                         f"(default {DEFAULT_MIN_AGE_SECONDS:.0f}, at least 30)")
     c.add_argument("--dry-run", action="store_true", help="report what would be done, change nothing")
     args = p.parse_args(argv)
+    if args.min_age_seconds < CLAIM_DEADLINE_SECONDS:
+        c.error(f"--min-age-seconds must be at least {CLAIM_DEADLINE_SECONDS:.0f}: a younger "
+                "segment's writer may not have claimed it yet")
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
 
-    storage, instance = _storage(args)
+    el, runs, close = _storages(args)
     try:
-        report = storage.compact(min_age_seconds=args.min_age_seconds, dry_run=args.dry_run)
+        report = compact_event_log(el, runs, min_age_seconds=args.min_age_seconds,
+                                   dry_run=args.dry_run)
     finally:
-        if instance is not None:
-            instance.dispose()
-        else:
-            storage.dispose()
+        close()
     print(json.dumps(report.as_dict(), indent=1))
     return 1 if report.errors else 0
 
