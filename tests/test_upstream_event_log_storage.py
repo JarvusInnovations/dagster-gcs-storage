@@ -14,7 +14,7 @@ class TestGCSEventLogStorage(TestEventLogStorage):
         return False
 
     def can_write_cached_status(self) -> bool:
-        return False
+        return True  # status_cache.py
 
     @pytest.fixture(name="instance", scope="function")
     def instance(self, storage_config):
