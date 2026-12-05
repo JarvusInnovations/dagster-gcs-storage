@@ -527,6 +527,9 @@ deletes it when it ends.
 segment. Ids sort by segment generation, then by line.
 
 - A segment holds at most 1,000 events; a longer flush is split into several segments.
+- Ids are not guaranteed unique: two segments that commit in the same microsecond get the same
+  generation and so the same ids (about 1 segment in 1,900 at 500 writes/s; see "Generation
+  collisions").
 - The id fits a signed 64-bit integer while the generation is below 9.22e15. GCS generations are
   today microsecond timestamps (about 1.8e15; the emulator does the same), which reach 9.22e15 in
   the year 2262.
@@ -595,7 +598,7 @@ What this shows:
   processes writing at once (the multiprocess executor shape, or a reader tailing while two runs
   write).
 - **Still open for real GCS:** whether generations can ever collide across object names (none
-  seen, not documented as impossible); the upper bound on how late a segment can appear; and
+  seen here, not documented as impossible; since answered: they do, see "Generation collisions"); the upper bound on how late a segment can appear; and
   whether the generation stays a microsecond timestamp (the encoding only needs it below 9.22e15).
 
 Consequence for the design: a run's storage-id cursor is exact when one process writes the run
@@ -1001,12 +1004,10 @@ it. 21 batches per scenario: 20,160 segments per configuration.
   (0.71 to 0.76 s: the window plus the listing time the clock bound lags by). The p99 and max fell,
   within the noise of a loaded host.
 - One different_runs batch with the window ended with 479 distinct ids for 480 one-event segments
-  that were all written without error. The script keys writes by generation, so the likeliest
-  explanation is two segments that got the same generation, the first such collision seen in about
-  85,000 segments; it was not confirmed because the batch was deleted before it was examined, and
-  the script as it ran then could not tell it apart from a lost write (it now counts collisions by
-  segment name). Two segments with one generation would
-  give two events the same storage id.
+  that were all written without error. Two segments had the same generation: that version of the
+  script keyed writes and ids by generation, and a failed write would have stopped the batch, so
+  nothing else lowers both counts by one. The batch was gone before it could be examined, but the
+  next section reproduces the collision 63 times. The script now counts collisions by segment name.
 
 ### Costs
 
@@ -1040,3 +1041,59 @@ Read-back on both: 4 runs SUCCESS with 16 / 18 / 21 / 23 events, 2 processes in 
 run, no timestamp inversion, 47 requests, no late-segment warning. The emulator wall times were
 taken while the real-GCS suites ran on the same host and are not comparable; the real-GCS times
 match the earlier run (9.9 / 16.5 / 10.1 / 16.6 s).
+
+## Generation collisions (`experiments/generation_collisions.py`)
+
+The 479 of 480 above asked whether two segments can get the same generation. Real GCS, one run of
+the script: 12 writer processes with 4 threads each (48 concurrent writers) create segment objects
+exactly as `_write_segment` does (create-only upload of a one-line JSONL body with the `dgs`
+metadata, under `events/<date>/<run>/<writer>-<seq>.jsonl`), 60,000 into one run directory
+(same_run) and 60,000 into one run directory per process (different_runs), about 450 to 510
+writes per second. Every object's name, generation, metageneration, size, process, thread and
+write start and return were recorded; nothing was deleted until the analysis was done, and a full
+listing of the prefix was compared against the writers' records.
+
+| scenario | segments | generations shared by 2 names | within one run directory | across runs | same process (other thread) | expected if commits were spread uniformly |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| same_run | 60,000 | 32 | 32 | 0 | 2 | 15.5 |
+| different_runs | 60,000 | 31 | 2 | 29 | 2 | 16.6 |
+| all | 120,000 | 63 | 34 | 29 | 4 | |
+
+- **Confirmed: generations collide.** 120,000 distinct object names carried 119,937 distinct
+  generations. The listing agreed with the writers' records object for object (none missing, no
+  generation different). Every collision was a pair, never three; all 63 pairs were writes that
+  overlapped in time, each generation inside both writes' windows, returning within 26 ms of each
+  other. Every metageneration was 1: these are first versions of new objects, not overwrites.
+- Example (same_run): two segments of one run written by two processes, 212 bytes each,
+  metageneration 1, both generation 1796432402577013. One write ran from 1796432402.409 to
+  .638 s (host clock), the other from .471 to .633 s, so they overlapped by 162 ms and the
+  generation lies inside both.
+- **The events really get the same storage id.** Read through `GCSEventLogStorageV2` (listing and
+  `_seg_bounds`, the code that assigns ids), all 34 within-run pairs gave both segments the same
+  ids. Within a run, `get_records_for_run` then returns two events with one id, a cursor at that
+  id skips the second, and anything keyed by id (`get_logs_for_all_runs_by_log_id` returns a dict)
+  keeps one. Across runs (29 pairs) per-run reads are unaffected but global reads by id are.
+- **Rate.** About 1 segment in 1,900 at 450 to 510 writes per second from 48 writers, roughly
+  twice what uniformly spread commit times would give (writes from many threads bunch). It falls
+  with the write rate and the number of concurrent writers: the earlier runs at 70 to 100 writes
+  per second from 6 to 8 processes saw 1 collision in about 66,000 segments (the 479 of 480).
+  Writes from one process are serialised by the storage's flush lock, so a collision needs two
+  processes (or two storage objects) writing at the same moment.
+
+**Proposal (not built): claim each generation with a create-only marker.** After a segment write
+returns generation `g`, the writer creates `gens/<g>` with `if_generation_match=0` and the segment
+name as its body. If that succeeds (all but about 1 in 1,900 at this rate) nothing else happens.
+If it fails with 412, another segment holds `g`: the writer writes the same body again under a new
+name (a new generation), then deletes its losing segment, all before `flush()` returns. Readers
+already have every generation in their listing; when two listed segments share one, they read the
+marker and ignore the segment it does not name. Cost: one extra create-only request per segment
+(requests per event 1.0 to 2.0 at one event per segment, 0.054 to about 0.096 for the 500-event
+run of experiment C), about one write latency more per flush (median 70 ms on real GCS), one GET
+per collision on reads, and one marker object per segment, deleted by the writer once the settle
+window has passed (another request) or by a lifecycle rule on `gens/` (a bucket setting). A writer
+killed between losing a claim and rewriting leaves a segment readers ignore, so up to one segment
+of events is lost, the same class of loss as a hard kill with a full buffer. Cheaper changes do
+not remove the collision: spending id bits on a hash of the name only makes it rarer (the id has
+room for about 5,100 values per generation, of which 1,000 are lines), and breaking ties by name
+at read time cannot give global ids, because a reader of one run never lists the other run's
+segment.

@@ -37,6 +37,11 @@ Two layouts are selectable with `layout`:
   against the server's clock, which costs a tail about that much latency. A process also notices
   a segment that appears below a cursor it has passed, logs a warning and, for run tails, hands its
   events to the next tail (`late_segments: deliver`). A full re-read always sees every event.
+- **Storage ids are not always unique (v2, known, not fixed).** Two segments that commit in the
+  same microsecond get the same GCS generation and so the same storage ids: 63 of 120,000 segments
+  written by 48 concurrent writers (about 500 writes per second), fewer at lower rates. Within one
+  run that means two events with one id, and a cursor at that id skips the second. A fix is
+  proposed in `RESULTS.md`, "Generation collisions".
 - **Buffered events (v2).** Each process buffers events and writes them every `flush_events`
   events or `flush_seconds` seconds (50 and 2 s by default). Run status changes, step terminal
   events (success, failure, skip, retry) and asset materializations, observations and failed
