@@ -307,6 +307,7 @@ class GCSRunStorageV2(GCSRunStorage):
     def wipe(self) -> None:
         for prefix in (RUNS_PREFIX, BY_ID_PREFIX, SNAPSHOT_PREFIX, KV_PREFIX):
             self.store.delete_prefix(prefix)
+        self.backfills.wipe()
         self.locator.forget()
         with self._cache_lock:
             self._cache.clear()

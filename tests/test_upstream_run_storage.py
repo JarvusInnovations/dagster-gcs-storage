@@ -26,6 +26,19 @@ class TestGCSRunStorage(TestRunStorage):
     def supports_add_historical_run(self) -> bool:
         return True
 
+    # Backfill filters the backend implements (backfills.py); the suite skips these by default.
+    def supports_backfill_tags_filtering_queries(self) -> bool:
+        return True
+
+    def supports_backfill_job_name_filtering_queries(self) -> bool:
+        return True
+
+    def supports_backfill_id_filtering_queries(self) -> bool:
+        return True
+
+    def supports_backfills_count(self) -> bool:
+        return True
+
     @pytest.fixture(name="instance", scope="function")
     def instance(self, storage_config):
         with gcs_instance(storage_config) as instance:

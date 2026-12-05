@@ -59,6 +59,7 @@ from dagster._serdes import deserialize_value, serialize_value
 from dagster._time import datetime_from_timestamp, get_current_datetime
 
 from dagster_gcs_storage._stubs import stub
+from dagster_gcs_storage.backfills import BackfillMixin, BackfillStore
 from dagster_gcs_storage.bucket import BucketStore, ObjectInfo, PreconditionFailed
 
 RUNS_PREFIX = "runs/"
@@ -194,19 +195,20 @@ def _matches(row: _RunRow, f: RunsFilter) -> bool:
     return True
 
 
-class GCSRunStorage(RunStorage):
+class GCSRunStorage(BackfillMixin, RunStorage):
     """Run storage over a BucketStore. Single writer per run is the supported model.
 
     Capability flags (documentation for operators; nothing in Dagster reads them):
     """
 
-    SUPPORTS_BACKFILLS = False
+    SUPPORTS_BACKFILLS = True  # backfills.py
     SUPPORTS_DAEMON_HEARTBEATS = False
 
     def __init__(self, store: BucketStore) -> None:
         self.store = store
         self._cache: dict[str, tuple[int, _RunRow]] = {}
         self._cache_lock = threading.Lock()
+        self.backfills = BackfillStore(store)
         super().__init__()
 
     # ---- object helpers -----------------------------------------------------------------
@@ -388,6 +390,7 @@ class GCSRunStorage(RunStorage):
         for prefix in (RUNS_PREFIX, SNAPSHOT_PREFIX, KV_PREFIX):
             self.store.delete_prefix(prefix)
         self.store.delete(RUN_COUNTER_KEY)
+        self.backfills.wipe()
         with self._cache_lock:
             self._cache.clear()
 
@@ -566,7 +569,7 @@ class GCSRunStorage(RunStorage):
         for k, v in pairs.items():
             self.store.write(KV_PREFIX + quote(k, safe=""), v.encode())
 
-    # ---- out of scope for the target use (no daemon, no backfills) ----------------------
+    # ---- out of scope for the target use (no daemon) ----------------------
 
     @stub("daemon heartbeats: no daemon in the supported model")
     def add_daemon_heartbeat(self, daemon_heartbeat) -> None: ...
@@ -577,23 +580,6 @@ class GCSRunStorage(RunStorage):
 
     @stub("daemon heartbeats: no daemon in the supported model")
     def wipe_daemon_heartbeats(self) -> None: ...
-
-    def get_backfills(self, filters=None, cursor=None, limit=None, status=None):
-        # Empty rather than raising: the UI's runs feed merges runs with backfills.
-        return []
-
-    def get_backfills_count(self, filters=None) -> int:
-        return 0
-
-    def get_backfill(self, backfill_id: str):
-        # None rather than raising: callers probe for a backfill tag on ordinary runs.
-        return None
-
-    @stub("backfills: not needed for the target use")
-    def add_backfill(self, partition_backfill) -> None: ...
-
-    @stub("backfills: not needed for the target use")
-    def update_backfill(self, partition_backfill) -> None: ...
 
     @property
     def supports_bucket_queries(self) -> bool:
