@@ -49,6 +49,7 @@ from dagster._core.storage.event_log.base import (
 from dagster._serdes import deserialize_value, serialize_value
 
 from dagster_gcs_storage._stubs import stub
+from dagster_gcs_storage.asset_checks import AssetCheckReadsMixin
 from dagster_gcs_storage.bucket import BucketStore, PreconditionFailed
 from dagster_gcs_storage.ids import (
     BlockIdAllocator,
@@ -95,7 +96,7 @@ class _Ev:
         return EventLogRecord(storage_id=self.storage_id, event_log_entry=self.entry)
 
 
-class GCSEventLogStorage(EventLogStorage):
+class GCSEventLogStorage(AssetCheckReadsMixin, EventLogStorage):
     """Event log over a BucketStore.
 
     Capability flags (documentation for operators; nothing in Dagster reads them):
@@ -103,7 +104,7 @@ class GCSEventLogStorage(EventLogStorage):
 
     SUPPORTS_DYNAMIC_PARTITIONS = False
     SUPPORTS_CONCURRENCY_LIMITS = False
-    SUPPORTS_ASSET_CHECKS = False
+    SUPPORTS_ASSET_CHECKS = True  # asset_checks.py
 
     def __init__(
         self,
@@ -659,10 +660,6 @@ class GCSEventLogStorage(EventLogStorage):
         pass
 
     @property
-    def supports_asset_checks(self) -> bool:  # type: ignore[override]
-        return False
-
-    @property
     def asset_records_have_last_planned_and_failed_materializations(self) -> bool:
         return True
 
@@ -734,17 +731,3 @@ class GCSEventLogStorage(EventLogStorage):
 
     @stub("concurrency: SUPPORTS_CONCURRENCY_LIMITS = False")
     def get_pool_limits(self): ...
-
-    @stub("asset checks: SUPPORTS_ASSET_CHECKS = False")
-    def get_asset_check_execution_history(
-        self, check_key, limit, cursor=None, status=None, partition_filter=None
-    ): ...
-
-    @stub("asset checks: SUPPORTS_ASSET_CHECKS = False")
-    def get_latest_asset_check_execution_by_key(self, check_keys, partition_filter=None): ...
-
-    @stub("asset checks: SUPPORTS_ASSET_CHECKS = False")
-    def get_asset_check_partition_info(self, keys, after_storage_id=None, partition_keys=None): ...
-
-    @stub("asset checks: SUPPORTS_ASSET_CHECKS = False")
-    def get_asset_check_summary_records(self, asset_check_keys): ...
