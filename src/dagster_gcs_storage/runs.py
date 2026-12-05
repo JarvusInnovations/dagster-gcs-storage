@@ -58,9 +58,9 @@ from dagster._core.storage.tags import (
 from dagster._serdes import deserialize_value, serialize_value
 from dagster._time import datetime_from_timestamp, get_current_datetime
 
-from dagster_gcs_storage._stubs import stub
 from dagster_gcs_storage.backfills import BackfillMixin, BackfillStore
 from dagster_gcs_storage.bucket import BucketStore, ObjectInfo, PreconditionFailed
+from dagster_gcs_storage.heartbeats import HeartbeatMixin
 
 RUNS_PREFIX = "runs/"
 RUN_COUNTER_KEY = "meta/run_counter"
@@ -195,14 +195,14 @@ def _matches(row: _RunRow, f: RunsFilter) -> bool:
     return True
 
 
-class GCSRunStorage(BackfillMixin, RunStorage):
+class GCSRunStorage(BackfillMixin, HeartbeatMixin, RunStorage):
     """Run storage over a BucketStore. Single writer per run is the supported model.
 
     Capability flags (documentation for operators; nothing in Dagster reads them):
     """
 
     SUPPORTS_BACKFILLS = True  # backfills.py
-    SUPPORTS_DAEMON_HEARTBEATS = False
+    SUPPORTS_DAEMON_HEARTBEATS = True  # heartbeats.py
 
     def __init__(self, store: BucketStore) -> None:
         self.store = store
@@ -391,6 +391,7 @@ class GCSRunStorage(BackfillMixin, RunStorage):
             self.store.delete_prefix(prefix)
         self.store.delete(RUN_COUNTER_KEY)
         self.backfills.wipe()
+        self.wipe_daemon_heartbeats()
         with self._cache_lock:
             self._cache.clear()
 
@@ -568,18 +569,6 @@ class GCSRunStorage(BackfillMixin, RunStorage):
         # Last writer wins per key, as with the SQL storages' upsert.
         for k, v in pairs.items():
             self.store.write(KV_PREFIX + quote(k, safe=""), v.encode())
-
-    # ---- out of scope for the target use (no daemon) ----------------------
-
-    @stub("daemon heartbeats: no daemon in the supported model")
-    def add_daemon_heartbeat(self, daemon_heartbeat) -> None: ...
-
-    def get_daemon_heartbeats(self):
-        # Empty rather than raising, so the UI's daemon health view still loads.
-        return {}
-
-    @stub("daemon heartbeats: no daemon in the supported model")
-    def wipe_daemon_heartbeats(self) -> None: ...
 
     @property
     def supports_bucket_queries(self) -> bool:
