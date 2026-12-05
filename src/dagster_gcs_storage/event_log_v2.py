@@ -9,6 +9,10 @@ Layout under the configured prefix:
         creation date from its ``by-id/`` pointer, so a run that spans midnight stays under one
         date. <run dir> is the run id, or "_runless" (dated by flush) for events with no run.
         Custom metadata ``dgs`` = {"n": lines[, "min": id, "max": id]}.
+    events/YYYY/MM/DD/<run dir>/~c-<generation>-<count>-<hash>.jsonl
+        A compacted object: replaces segments of a finished run, keeping their names,
+        generations and storage ids (written out on every line). Readers see the segments it
+        names, never it (see compaction.py for the layout, the reader rules and why they hold).
     event-runs/<run_id>     date pointer for events of a run that has no ``by-id/`` pointer
     assets/latest/<quoted asset key>
         One small JSON document per asset key: the latest materialization, observation,
@@ -19,7 +23,8 @@ Layout under the configured prefix:
     gens/<generation, 19 digits>
         Claim marker of a segment generation, created once (create-only) by the writer right
         after the segment; body and metadata ``dgs`` = {"seg": <segment key>} name the segment
-        that owns the generation. Never deleted here (see "Generation claims").
+        that owns the generation. Deleted by compaction once no other segment can contest it,
+        and with the segments it names by ``delete_events`` and ``wipe``.
 
 Event ids (scheme "generation", the default): an event's storage_id is
 
@@ -45,10 +50,10 @@ listed too). A segment with no marker yet is pending: cursor reads wait for it, 
 it; other reads leave it out until it is claimed. A segment still without a marker
 ``CLAIM_DEADLINE_SECONDS`` after its generation is read as it is (its writer died between write
 and claim, or it predates markers). A losing segment whose writer died before rewriting it is
-ignored; ``repair_unclaimed`` rewrites it (not called automatically; compaction will). Markers
-are one small object per segment and are not deleted here: compaction, or a lifecycle rule on
-``gens/``, will remove them, but only for segments ``repair_unclaimed`` has already passed over
-(without its marker a leftover losing segment would be read again).
+ignored; ``repair_unclaimed`` rewrites it (compaction does, for the runs it compacts). Markers
+are one small object per segment; compaction deletes those of the segments it replaces when its
+listing of every segment shows no other segment with that generation (a leftover losing
+segment would otherwise be read again without its marker; see compaction.py).
 
 Buffering: each process buffers events and flushes them as one segment per run when
 ``flush_events`` events have accumulated, when the oldest has waited ``flush_seconds`` (a
@@ -790,7 +795,8 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
 
     def repair_unclaimed(self, min_age_seconds: float = REPAIR_MIN_AGE_SECONDS) -> dict[str, int]:
         """Make every segment at least ``min_age_seconds`` old (server clock) own its generation,
-        without losing or doubling an event. Not called automatically; compaction will call it.
+        without losing or doubling an event. Not called automatically; compaction repairs the
+        runs it compacts (``_repair``), and this skips directories that hold a compacted object.
 
         - A segment with no marker is claimed now. If that claim is lost, it is treated as below.
         - A segment whose generation another segment owns (its writer lost the claim and died

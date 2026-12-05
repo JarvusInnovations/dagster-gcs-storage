@@ -34,9 +34,12 @@ listed is gone when its body is read, the read lists again.
 
 Writing a compaction (``compact_event_log``), per run directory:
 
-    1. repair: segments with no claim marker are claimed and losing segments rewritten
-       (``repair_unclaimed`` restricted to the run); only segments whose marker names them are
-       taken
+    1. ownership: a segment is taken when its marker names it, or when it has no marker and is
+       the only segment with its generation in the pass's global listing (the readers'
+       shortcut; a marker another compactor just deleted looks like this). Any other segment
+       (lost its claim, shares its generation, or no marker and contested) goes through
+       ``repair_unclaimed``'s repair for this run (claim, or rewrite under a new generation and
+       delete) and is left for a later pass, so no event of the run stays in a losing segment
     2. write the compacted object, create-only (sources: every source of the compacted objects
        already there plus the run's settled, owned segments)
     3. delete the claim markers of the sources whose generation no other segment holds
