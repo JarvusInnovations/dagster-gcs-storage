@@ -47,6 +47,7 @@ from dagster._core.storage.event_log.base import (
     PlannedMaterializationInfo,
 )
 from dagster._serdes import deserialize_value, serialize_value
+from dagster._utils.concurrency import ConcurrencyKeyInfo
 
 from dagster_gcs_storage._stubs import stub
 from dagster_gcs_storage.asset_checks import AssetCheckReadsMixin
@@ -57,6 +58,7 @@ from dagster_gcs_storage.ids import (
     RunSeqIdAllocator,
     TimeIdAllocator,
 )
+from dagster_gcs_storage.status_cache import STATUS_PREFIX, StatusCacheMixin
 
 EVENTS_PREFIX = "events/"
 RUNLESS_DIR = "_runless"
@@ -96,7 +98,7 @@ class _Ev:
         return EventLogRecord(storage_id=self.storage_id, event_log_entry=self.entry)
 
 
-class GCSEventLogStorage(AssetCheckReadsMixin, EventLogStorage):
+class GCSEventLogStorage(AssetCheckReadsMixin, StatusCacheMixin, EventLogStorage):
     """Event log over a BucketStore.
 
     Capability flags (documentation for operators; nothing in Dagster reads them):
@@ -226,6 +228,8 @@ class GCSEventLogStorage(AssetCheckReadsMixin, EventLogStorage):
     def wipe(self) -> None:
         self.store.delete_prefix(EVENTS_PREFIX)
         self.store.delete_prefix(WIPES_PREFIX)
+        self.store.delete_prefix(STATUS_PREFIX)
+        self._status_values().clear()
         self.store.delete_prefix("meta/run_ordinals/")
         self.store.delete("meta/event_id_counter")
         if self.allocator is not None:
@@ -240,9 +244,7 @@ class GCSEventLogStorage(AssetCheckReadsMixin, EventLogStorage):
             WIPES_PREFIX + quote(asset_key.to_string(), safe=""),
             json.dumps({"last_wipe_timestamp": get_current_timestamp()}).encode(),
         )
-
-    def wipe_asset_cached_status(self, asset_key: AssetKey) -> None:
-        pass  # no status cache is kept
+        self.wipe_asset_cached_status(asset_key)
 
     # ---- run-scoped reads ---------------------------------------------------------------
 
@@ -442,6 +444,7 @@ class GCSEventLogStorage(AssetCheckReadsMixin, EventLogStorage):
         state = self._asset_state()
         wipes = self._wipe_timestamps()
         keys = sorted(state, key=lambda k: k.to_string()) if asset_keys is None else asset_keys
+        statuses = self._cached_statuses(asset_keys)  # status_cache.py
         out = []
         for k in keys:
             s = state.get(k)
@@ -459,7 +462,7 @@ class GCSEventLogStorage(AssetCheckReadsMixin, EventLogStorage):
                         asset_details=(
                             AssetDetails(last_wipe_timestamp=wipes[k]) if k in wipes else None
                         ),
-                        cached_status=None,
+                        cached_status=self._status_for(statuses, k),
                         last_observation_record=last_obs.record() if last_obs else None,
                         last_planned_materialization_storage_id=(
                             planned.storage_id if planned else None
@@ -644,12 +647,6 @@ class GCSEventLogStorage(AssetCheckReadsMixin, EventLogStorage):
     def is_persistent(self) -> bool:
         return True
 
-    def can_read_asset_status_cache(self) -> bool:
-        return False
-
-    def can_write_asset_status_cache(self) -> bool:
-        return False
-
     def upgrade(self) -> None:
         pass
 
@@ -669,17 +666,16 @@ class GCSEventLogStorage(AssetCheckReadsMixin, EventLogStorage):
 
     # ---- stubs: out of scope ------------------------------------------------------------
 
-    @stub("asset status cache not kept")
-    def update_asset_cached_status_data(self, asset_key, cache_values) -> None: ...
-
     @stub("partitioned asset wipe not implemented")
     def wipe_asset_partitions(self, asset_key, partition_keys) -> None: ...
 
     @stub("data version partition tracking not implemented")
     def get_updated_data_version_partitions(self, asset_key, partitions, since_storage_id): ...
 
-    @stub("freshness state not implemented")
-    def get_freshness_state_records(self, keys): ...
+    def get_freshness_state_records(self, keys):
+        # Empty rather than raising: no freshness state is recorded (FreshnessDaemon reads this
+        # for every asset; with no records it evaluates nothing).
+        return {}
 
     @stub("dynamic partitions: SUPPORTS_DYNAMIC_PARTITIONS = False")
     def get_dynamic_partitions(self, partitions_def_name): ...
@@ -698,7 +694,10 @@ class GCSEventLogStorage(AssetCheckReadsMixin, EventLogStorage):
     @stub("dynamic partitions: SUPPORTS_DYNAMIC_PARTITIONS = False")
     def delete_dynamic_partition(self, partitions_def_name, partition_key): ...
 
-    @stub("concurrency: SUPPORTS_CONCURRENCY_LIMITS = False")
+    @stub(
+        "concurrency pools are not supported: remove concurrency.pools.default_limit from"
+        " dagster.yaml"
+    )
     def initialize_concurrency_limit_to_default(self, concurrency_key): ...
 
     @stub("concurrency: SUPPORTS_CONCURRENCY_LIMITS = False")
@@ -711,8 +710,18 @@ class GCSEventLogStorage(AssetCheckReadsMixin, EventLogStorage):
         # Empty rather than raising: the UI's deployment page lists concurrency keys.
         return set()
 
-    @stub("concurrency: SUPPORTS_CONCURRENCY_LIMITS = False")
-    def get_concurrency_info(self, concurrency_key): ...
+    # Reads answer "no pool has a limit" rather than raising: the QueuedRunCoordinator reads
+    # pools and limits on every dequeue, the run monitor reads claimed slots. Writes still raise.
+
+    def get_concurrency_info(self, concurrency_key):
+        return ConcurrencyKeyInfo(
+            concurrency_key=concurrency_key, slot_count=0, claimed_slots=[], pending_steps=[]
+        )
+
+    def get_concurrency_infos(self, concurrency_keys):
+        # Absent, not zero slots: the coordinator treats a pool with no info as unlimited and
+        # one with zero slots as blocked.
+        return {}
 
     @stub("concurrency: SUPPORTS_CONCURRENCY_LIMITS = False")
     def claim_concurrency_slot(self, concurrency_key, run_id, step_key, priority=None): ...
@@ -720,8 +729,8 @@ class GCSEventLogStorage(AssetCheckReadsMixin, EventLogStorage):
     @stub("concurrency: SUPPORTS_CONCURRENCY_LIMITS = False")
     def check_concurrency_claim(self, concurrency_key, run_id, step_key): ...
 
-    @stub("concurrency: SUPPORTS_CONCURRENCY_LIMITS = False")
-    def get_concurrency_run_ids(self): ...
+    def get_concurrency_run_ids(self):
+        return set()
 
     @stub("concurrency: SUPPORTS_CONCURRENCY_LIMITS = False")
     def free_concurrency_slots_for_run(self, run_id): ...
@@ -729,5 +738,5 @@ class GCSEventLogStorage(AssetCheckReadsMixin, EventLogStorage):
     @stub("concurrency: SUPPORTS_CONCURRENCY_LIMITS = False")
     def free_concurrency_slot_for_step(self, run_id, step_key): ...
 
-    @stub("concurrency: SUPPORTS_CONCURRENCY_LIMITS = False")
-    def get_pool_limits(self): ...
+    def get_pool_limits(self):
+        return []

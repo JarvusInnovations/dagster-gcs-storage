@@ -1147,6 +1147,7 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
             return new
 
         self._cas_latest(asset_key, reset)
+        self.wipe_asset_cached_status(asset_key)
 
     # ---- latest object per asset --------------------------------------------------------
 
@@ -1312,6 +1313,7 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
         keys = list(self.all_asset_keys()) if asset_keys is None else list(asset_keys)
         docs = self._docs(keys)
         wipes = self._wipe_timestamps() if any(d.get("wiped_at") for d in docs.values()) else {}
+        statuses = self._cached_statuses(asset_keys)  # status_cache.py
         out = []
         for k in keys:
             doc = docs.get(k)
@@ -1331,7 +1333,7 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
                             if doc.get("wiped_at")
                             else None
                         ),
-                        cached_status=None,
+                        cached_status=self._status_for(statuses, k),
                         last_observation_record=self._record(top["obs"]) if "obs" in top else None,
                         last_planned_materialization_storage_id=planned["id"] if planned else None,
                         last_planned_materialization_run_id=planned["run"] if planned else None,

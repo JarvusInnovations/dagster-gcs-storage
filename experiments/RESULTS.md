@@ -49,6 +49,10 @@ storage (empty cells before that).
 | 2026-12-05 | asset check reads, emulator, READ_MODE=flush | 52 / 1 / 0 | 110 / 16 / 24 | 37 / 0 / 0 |
 | 2026-12-05 | asset check reads, real GCS bucket | 52 / 1 / 0 | 109 / 17 / 24 | 37 / 0 / 0 |
 | 2026-12-05 | asset check reads, real GCS bucket, READ_MODE=flush | 52 / 1 / 0 | 110 / 16 / 24 | 37 / 0 / 0 |
+| 2026-12-05 | status cache and quiet stubs (PR 4), emulator | 52 / 1 / 0 | 110 / 17 / 23 | 37 / 0 / 0 |
+| 2026-12-05 | status cache, emulator, READ_MODE=flush | 52 / 1 / 0 | 111 / 16 / 23 | 37 / 0 / 0 |
+| 2026-12-05 | status cache, real GCS bucket | 52 / 1 / 0 | 110 / 17 / 23 | 37 / 0 / 0 |
+| 2026-12-05 | status cache, real GCS bucket, READ_MODE=flush | 52 / 1 / 0 | 111 / 16 / 23 | 37 / 0 / 0 |
 <!-- scores:end -->
 
 ## Emulator check (`experiments/precondition_probe.py`, formerly `emulator_probe.py`)
@@ -1651,3 +1655,56 @@ read into the event write path) and the `[dynamic]` variants, which need dynamic
 assertion up to `get_asset_check_partition_info(after_storage_id=99999999999999)`, which assumes
 small dense storage ids (this backend's ids are about 1.8e18), the same assumption as the three
 id tests in "Upstream suite scores by scheme"; the rest of each test does not run.
+### Quiet stubs and the partition status cache (`status_cache.py`)
+
+**Concurrency and freshness reads.** The QueuedRunCoordinator reads concurrency keys and pool
+limits on every dequeue; `get_pool_limits` raised, which it logged as "Failed to initialize op
+concurrency counter" (the run still dequeued). The FreshnessDaemon failed on
+`get_freshness_state_records`. These reads now give the "nothing configured" answer:
+`get_pool_limits` `[]`, `get_concurrency_infos` `{}` (a pool with no info is unlimited to the
+coordinator; one with zero slots would block), `get_concurrency_info` zero slots,
+`get_concurrency_run_ids` an empty set, `get_freshness_state_records` `{}`. Writes still raise:
+`set_concurrency_slots`, `delete_concurrency_limit`, `claim_concurrency_slot`,
+`check_concurrency_claim`, `free_concurrency_slot*`, and `initialize_concurrency_limit_to_default`
+(called only when `concurrency.pools.default_limit` is set; its message now says to remove it).
+Dynamic partitions, `wipe_asset_partitions` and `get_updated_data_version_partitions` still raise.
+
+**Partition status cache.**
+
+```
+assets/status/<quoted asset key>   AssetStatusCacheValue: materialized, failed and in-progress
+                                   subsets and the storage id they are current to
+```
+
+The SQL storages keep this value on the asset row and return it on the asset record; Dagster's
+own logic (`partition_status_cache`) starts from it and fetches only what changed after its
+storage id. It is now kept per asset in the bucket and put on the asset records
+(`get_asset_records(keys)` reads one small object per asset asked for, in parallel; for all assets
+one list plus reads of values not cached at their generation); a changed value is 1 write;
+`wipe_asset` and `wipe` delete it. `can_read_asset_status_cache` and
+`can_write_asset_status_cache` are True. Without it, a cold webserver works the status of a
+multi-partitioned asset out from the tags of every materialization, which in layout v2 means
+listing and reading every event segment.
+
+Partition status of the 21-key multi-partitioned asset after the backfill, read through GraphQL
+(`assetNodeOrError` with `partitionStats` and `assetPartitionStatuses`) from a webserver that was
+just restarted, as after Cloud Run scales it from zero; webserver bucket requests per read:
+
+| | target | cold read | warm read | warm again |
+| --- | --- | ---: | ---: | ---: |
+| before (no cache) | emulator | 155 (975 ms) | 7 | 7 |
+| before (trial) | real GCS | 268 (5.7 s) | 7 | |
+| after | emulator | 3 (52 ms) | 2 | 2 |
+| after | real GCS | 3 (398 ms) | 2 | 2 |
+
+The value the cold read found had been written by the webserver's earlier reads while the
+backfill ran; an asset whose status was never read pays the old cost once, to build it, plus one
+write. The cache adds one small read per asset to every `get_asset_records(keys)` call: during
+the backfill the 21 runs made 504 bucket requests instead of 399 (5 more per run). The daemon and
+webserver logged no tracebacks in these runs: the "Failed to initialize op concurrency counter"
+and FreshnessDaemon errors are gone.
+
+Suites: the event log suite's `test_store_and_wipe_cached_status` runs now (the test class
+declares `can_write_cached_status`) and passes, so event log goes from 109 / 17 / 24 to
+110 / 17 / 23 (buffer) and 110 / 16 / 24 to 111 / 16 / 23 (flush), on the emulator and real GCS,
+with the same failing tests. Run and schedule storage unchanged (52 / 1 / 0, 37 / 0 / 0).

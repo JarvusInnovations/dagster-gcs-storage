@@ -16,6 +16,9 @@ Phases (default: all of them, in this order):
 - ``checks``: launch a job for an asset with two checks (one passes, one fails) with GraphQL
   ``launchRun``, wait for the run, then read the checks back with ``assetChecksOrError`` and
   ``assetCheckExecutions``, counting the webserver's bucket requests for each query.
+- ``partitions``: after ``backfill``, restart the webserver (a cold process, as after Cloud Run
+  scales it from zero) and read the partitioned asset's status (``assetNodeOrError`` with
+  ``assetPartitionStatuses`` and ``partitionStats``) three times, counting bucket requests.
 
 Every phase ends with the daemon health the UI shows. Instance: examples/daemon_demo
 (dagster.yaml.template rendered into a temporary DAGSTER_HOME, QueuedRunCoordinator, in-process
@@ -46,7 +49,7 @@ from dagster_gcs_storage.testing import bucket_for, delete_prefix, session_prefi
 ROOT = Path(__file__).resolve().parent.parent
 DEMO = ROOT / "examples" / "daemon_demo"
 ASSET = "grid_asset"
-PHASES = ["backfill", "schedule", "checks"]
+PHASES = ["backfill", "schedule", "checks", "partitions"]
 STUB_RE = re.compile(r"(GCS\w+Storage\w*)\.(\w+): ([^\n\"]+)")
 
 
@@ -87,13 +90,19 @@ class Demo:
             argv, env=self.env, stdout=err, stderr=subprocess.STDOUT, start_new_session=True
         )
 
-    def start_all(self) -> None:
+    def start_webserver(self) -> None:
         defs = str(DEMO / "defs.py")
         self.start(
             "webserver",
             ["dagster-webserver", "-h", "127.0.0.1", "-p", str(self.port), "-f", defs],
         )
-        self.start("daemon", ["dagster-daemon", "run", "-f", defs])
+
+    def start_all(self) -> None:
+        self.start_webserver()
+        self.start("daemon", ["dagster-daemon", "run", "-f", str(DEMO / "defs.py")])
+        self.wait_for_webserver()
+
+    def wait_for_webserver(self) -> None:
         deadline = time.time() + 180
         while True:
             try:
@@ -106,6 +115,17 @@ class Demo:
                     raise RuntimeError(self.stderr("webserver")[-3000:]) from None
                 time.sleep(0.5)
         self.say(f"webserver up on 127.0.0.1:{self.port}; daemon pid {self.procs['daemon'].pid}")
+
+    def restart_webserver(self) -> None:
+        p = self.procs.pop("webserver")
+        os.killpg(p.pid, signal.SIGTERM)
+        p.wait(timeout=60)
+        old = self.home / "webserver.stderr"
+        old.rename(self.home / f"webserver-{int(time.time())}.stderr")
+        self.port = free_port()
+        self.start_webserver()
+        self.wait_for_webserver()
+        self.wait_for_workspace()
 
     def stop_all(self) -> None:
         for p in self.procs.values():
@@ -419,6 +439,21 @@ class Demo:
             )
             self.say(f"assetCheckExecutions {name} ({n} requests, {ms:.0f} ms): "
                      f"{json.dumps(d['assetCheckExecutions'])[:400]}")
+
+    def phase_partitions(self) -> None:
+        self.say("\n## partition status, cold webserver")
+        self.restart_webserver()
+        q = """query($k: AssetKeyInput!) { assetNodeOrError(assetKey: $k) { ... on AssetNode {
+             partitionStats { numMaterialized numPartitions numFailed numMaterializing }
+             assetPartitionStatuses { __typename
+               ... on MultiPartitionStatuses { primaryDimensionName
+                 ranges { primaryDimStartKey primaryDimEndKey } } } } } }"""
+        for attempt in ("cold", "warm", "warm again"):
+            d, n, ms = self.timed(q, {"k": {"path": [ASSET]}})
+            self.say(
+                f"{attempt}: {n} webserver requests, {ms:.0f} ms; "
+                f"{d['assetNodeOrError']['partitionStats']}"
+            )
 
     def health(self) -> None:
         d = self.gql(

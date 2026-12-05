@@ -114,6 +114,7 @@ events/YYYY/MM/DD/_runless/<writer>-<n>.jsonl  events with no run
 event-runs/<run_id>                          date of a run's events when the run has no by-id pointer
 assets/latest/<asset key>                    latest materialization/observation/planned/failed, per partition
 assets/wipes/<asset key>                     asset wipe tombstones
+assets/status/<asset key>                    partition status cache value per asset
 snapshots/<snapshot_id>                      job and execution plan snapshots, content-addressed
 kv/<key>                                     daemon cursor key-value pairs
 gens/<generation>                            claim marker: names the segment that owns the generation
