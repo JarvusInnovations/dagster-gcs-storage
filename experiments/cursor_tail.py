@@ -15,8 +15,9 @@ Injected lateness (HIDE > 0): each tail's bucket store leaves a segment out of i
 HIDE_SECONDS after it first lists it, for a fraction HIDE of segments (picked per tail by a hash
 of the name), keeping its generation. To that tail the segment becomes visible HIDE_SECONDS late,
 beyond the settle window, as a segment whose commit stalled would. After the writers finish, the
-parent writes one more event (the sentinel) once every hidden segment is visible again, because a
-global read returns late events only together with a new one.
+parent writes one event a second (sentinels, left out of the counts) until every tail has stopped,
+because a global read returns late events only together with a new one; with HIDE a tail stops once
+every segment hidden from it has been visible for a while and a read after that had a new event.
 
 Each batch: WRITERS spawned processes store EVENTS events each through GCSEventLogStorageV2 into
 a fresh run (same_run: one run for all writers; different_runs: one run per writer) under a fresh
@@ -134,13 +135,15 @@ def tailer(args):
         def list(self, prefix, start_offset=None, end_offset=None):
             now = time.monotonic()
             for o in super().list(prefix, start_offset, end_offset):
-                if o.key.endswith(".jsonl") and HIDE and (
-                    int(hashlib.sha1((seed + o.key).encode()).hexdigest()[:8], 16) / 0xFFFFFFFF
-                    < HIDE
-                ):
+                if o.key.endswith(".jsonl") and hidden(o.key):
                     if now - self.first_seen.setdefault(o.key, now) < HIDE_SECONDS:
                         continue
                 yield o
+
+    def hidden(key: str) -> bool:
+        return bool(HIDE) and (
+            int(hashlib.sha1((seed + key).encode()).hexdigest()[:8], 16) / 0xFFFFFFFF < HIDE
+        )
 
     store = HidingStore(_bucket(), prefix)
     kw = {"relist_seconds": float(RELIST)} if RELIST is not None else {}
@@ -153,16 +156,25 @@ def tailer(args):
         time.sleep(0.001)
     deadline = time.time() + TAIL_DEADLINE
     stop_at = None
+    last_new = 0.0  # when a read last returned an event above the cursor
     while time.time() < deadline:
         if stop_at is None and done.is_set():
-            stop_at = time.time() + SETTLE + 3.0 + (HIDE_SECONDS + 2.0 if HIDE else 0.0)
+            stop_at = time.time() + SETTLE + 3.0
         if stop_at is not None and time.time() > stop_at:
-            break
+            # with hidden segments: stop once every one of them has been visible for a while
+            # and a read with a new event (a sentinel) came after that
+            shown = max((t + HIDE_SECONDS for k, t in store.first_seen.items() if hidden(k)),
+                        default=0.0)
+            if not HIDE or (time.monotonic() > shown + SETTLE + 1.5
+                            and last_new > shown + SETTLE + 1.5):
+                break
         if scenario == "same_run":
             conn = log.get_records_for_run(run_id, EventLogCursor.from_storage_id(cursor).to_string())
             now = time.time()
             for rec in conn.records:
                 got.append((rec.storage_id, now, rec.storage_id <= cursor))
+            if any(rec.storage_id > cursor for rec in conn.records):
+                last_new = time.monotonic()
             cursor = EventLogCursor.parse(conn.cursor).storage_id()
         else:
             out = log.get_logs_for_all_runs_by_log_id(after_cursor=cursor)
@@ -170,6 +182,8 @@ def tailer(args):
             for sid in out:
                 got.append((sid, now, sid <= cursor))
             if out:
+                if max(out) > cursor:
+                    last_new = time.monotonic()
                 cursor = max(out)
         reads += 1
         time.sleep(POLL)
@@ -180,10 +194,7 @@ def tailer(args):
         "settle_waits": log.settle_waits,
         "settle_wait_s": log.settle_wait_seconds,
         "requests": store.requests.total,
-        "hidden": len(store.first_seen) and sum(
-            1 for k in store.first_seen
-            if int(hashlib.sha1((seed + k).encode()).hexdigest()[:8], 16) / 0xFFFFFFFF < HIDE
-        ),
+        "hidden": sum(1 for k in store.first_seen if hidden(k)),
     }
     log.dispose()
     return got, stats
@@ -229,13 +240,17 @@ def run_batch(wpool, tpool, manager, base, scenario, b) -> dict:
         for r in wpool.map(writer, jobs):
             writes.update(r)
         done.set()
-        if HIDE:
-            # release events held by global tails: one more event once every hidden segment shows
-            time.sleep(HIDE_SECONDS + SETTLE + 1.0)
-            writes.update(writer((prefix, run_ids[0], WRITERS, time.time(), 1)))
+        sentinels: set[int] = set()
+        while HIDE and not tres.ready():
+            # a global read returns late events only with a new one: keep writing one a second
+            # (the sentinels; not counted) until every tail has stopped
+            sentinels |= {g for g, _ in writer((prefix, run_ids[0], WRITERS, time.time(), 1)).values()}
+            time.sleep(1.0)
         returned_at = {g: t for g, t in writes.values()}
         tails = tres.get()
-        ids = all_ids(prefix)
+        ids = {i for i in all_ids(prefix) if i // 1000 not in sentinels}
+        for got, _ in tails:
+            got[:] = [x for x in got if x[0] // 1000 not in sentinels]
         return {"ids": ids, "returned_at": returned_at, "tails": tails, "segments": len(writes),
                 "collisions": len(writes) - len(returned_at)}
     finally:
