@@ -134,7 +134,8 @@ def tailer(args):
 
         def list(self, prefix, start_offset=None, end_offset=None):
             now = time.monotonic()
-            for o in super().list(prefix, start_offset, end_offset):
+            kw = {"end_offset": end_offset} if end_offset is not None else {}
+            for o in super().list(prefix, start_offset, **kw):
                 if o.key.endswith(".jsonl") and hidden(o.key):
                     if now - self.first_seen.setdefault(o.key, now) < HIDE_SECONDS:
                         continue
