@@ -16,6 +16,7 @@
                                    # ids) | flush (flush before reading in the writer)
           settle_seconds: 0.5      # v2: cursor reads skip segments younger than this
           late_segments: deliver   # v2: deliver | log (segments seen below a passed cursor)
+          relist_seconds: 600      # v2: how far below a cursor reads look for late segments
 """
 
 from __future__ import annotations
@@ -28,7 +29,11 @@ from dagster._serdes import ConfigurableClass, ConfigurableClassData
 
 from dagster_gcs_storage.bucket import BucketStore, GCSBucketStore
 from dagster_gcs_storage.event_log import GCSEventLogStorage
-from dagster_gcs_storage.event_log_v2 import DEFAULT_SETTLE_SECONDS, GCSEventLogStorageV2
+from dagster_gcs_storage.event_log_v2 import (
+    DEFAULT_RELIST_SECONDS,
+    DEFAULT_SETTLE_SECONDS,
+    GCSEventLogStorageV2,
+)
 from dagster_gcs_storage.runs import GCSRunStorage
 from dagster_gcs_storage.runs_v2 import GCSRunStorageV2, RunLocator
 
@@ -51,6 +56,7 @@ class GCSDagsterStorage(DagsterStorage, ConfigurableClass):
         read_mode: str = "buffer",
         settle_seconds: float = DEFAULT_SETTLE_SECONDS,
         late_segments: str = "deliver",
+        relist_seconds: float = DEFAULT_RELIST_SECONDS,
         inst_data: ConfigurableClassData | None = None,
         store: BucketStore | None = None,
     ) -> None:
@@ -71,6 +77,7 @@ class GCSDagsterStorage(DagsterStorage, ConfigurableClass):
                 read_mode=read_mode,
                 settle_seconds=settle_seconds,
                 late_segments=late_segments,
+                relist_seconds=relist_seconds,
             )
         elif layout == "v1":
             self._run_storage = GCSRunStorage(self.store)
@@ -100,6 +107,9 @@ class GCSDagsterStorage(DagsterStorage, ConfigurableClass):
                 float, is_required=False, default_value=DEFAULT_SETTLE_SECONDS
             ),
             "late_segments": Field(str, is_required=False, default_value="deliver"),
+            "relist_seconds": Field(
+                float, is_required=False, default_value=DEFAULT_RELIST_SECONDS
+            ),
         }
 
     @classmethod
