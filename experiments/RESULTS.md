@@ -1969,6 +1969,7 @@ every-minute schedule still running, an asset check run), then the `compact` pha
 | --- | --- | ---: | ---: | --- | --- | --- |
 | real GCS | 16.2 s, 584 requests | 24 of 26 | 170 + 170 | 2 / 0 | 568 -> 280 | unchanged (24 runs) |
 | emulator, `backfill checks compact` only | 14.2 s, 536 requests | 22 of 23 | 156 + 156 | 1 / 0 | 402 -> 118 | unchanged (22 runs) |
+| emulator, all phases | 6.7 s, 584 requests | 24 of 26 | 170 + 170 | 2 / 0 | 550 -> 256 | unchanged (24 runs) |
 
 The directories left are the schedule's newest runs and the runless events the daemon keeps
 writing (a `_runless` directory is compacted once it has been quiet for the age). The webserver
