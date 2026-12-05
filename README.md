@@ -73,6 +73,58 @@ Two layouts are selectable with `layout`:
   reads only the run bodies it returns; event history queries still list every segment. That is
   fine for hundreds or a few thousand runs, not for high-volume deployments.
 
+## What a deployment needs
+
+The target is a Dagster instance that costs nothing at rest: webserver, daemon and code server on
+Cloud Run scaling to zero, all state in one bucket. `examples/on_demand_instance/` has the
+instance config. What this backend now covers, and what it does not:
+
+**Supported**
+
+- Runs, run tags, snapshots, run groups, the run queue (QueuedRunCoordinator) and the daemon's
+  cursor key-value store.
+- The event log for one writer per run (several processes per run with the multiprocess
+  executor, see "Supported model"), asset records, partitions materialized, planned and failed.
+- Partition backfills (job and asset backfills) launched from the UI or GraphQL and run by the
+  BackfillDaemon.
+- Schedule storage: schedules and sensors (instigator state, ticks with retention purge),
+  automation condition evaluations, so the scheduler, sensor and asset daemons run.
+- Daemon heartbeats: the UI's daemon health page.
+- Asset check reads: checks and their executions in the UI and GraphQL.
+- The asset partition status cache, so a cold webserver reads a partitioned asset's status in a
+  few requests (3 instead of 155 for 21 multi-partition keys, `RESULTS.md`).
+- Concurrency and freshness reads answer "nothing configured" (no pool limits, no freshness
+  state), so the queued run coordinator and the FreshnessDaemon run quietly.
+- Compute logs: not this package, but dagster-gcp's `GCSComputeLogManager` keeps them in the same
+  bucket; asset outputs can go there through a GCS IO manager.
+
+**Not supported**
+
+- Concurrency pools (`concurrency.pools`, op or run pool limits): setting or claiming slots raises.
+  Leave pool limits unset.
+- Dynamic partitions (`DynamicPartitionsDefinition`): all five methods raise.
+- Freshness state is not recorded (freshness policies evaluate nothing), data version tracking
+  across partitions (`get_updated_data_version_partitions`) raises, and so does
+  `wipe_asset_partitions`.
+- The asset check write-time check for duplicate planned events (the SQL storages raise from
+  `store_event`).
+- High volume. Every global query lists objects and filters in memory; storage ids are large
+  (about 1.8e18), so anything that assumes small dense ids misreads them.
+
+**What the deployment itself still has to provide**
+
+- A daemon only when there is work for it: the QueuedRunCoordinator, schedules, sensors and
+  backfills need `dagster-daemon run`, and a running daemon is not at rest (it polls the bucket:
+  about 90 requests a minute on real GCS with nothing scheduled, more than half of them listings).
+  Without a daemon use the DefaultRunCoordinator: UI runs start at once, nothing else does.
+- Runs live in the code server's container (the default run launcher starts them as
+  subprocesses), so the code server needs CPU allocated outside requests and a timeout longer
+  than the longest run; a container stopped mid-run leaves the run STARTED unless the daemon's run
+  monitoring is on to fail it.
+- Waking the daemon for a schedule: the daemon is not a request-driven server, so something
+  outside Dagster has to start it before a schedule is due (for example Cloud Scheduler starting a
+  Cloud Run job that runs `dagster-daemon run` for a while).
+
 ## Configuration
 
 ```yaml
