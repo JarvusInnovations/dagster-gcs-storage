@@ -246,11 +246,13 @@ class Demo:
         return [r for r in self.requests()[since:] if r[1] == "daemon"]
 
     def window(self, seconds: float) -> tuple[int, int]:
-        """(daemon requests, of which writes) over the next ``seconds``."""
+        """(daemon requests, of which writes) over the next ``seconds``; logs them by kind."""
         start = len(self.requests())
         time.sleep(seconds)
         rows = self.daemon_requests(start)
-        return len(rows), sum(1 for r in rows if r[3] == "upload")
+        kinds = collections.Counter(r[3] for r in rows)
+        self.say(f"  daemon requests by kind over {seconds:.0f} s: {dict(sorted(kinds.items()))}")
+        return len(rows), kinds["upload"]
 
     def ticks(self, kind: str, sel: dict) -> list[dict]:
         if kind == "sensor":
