@@ -638,34 +638,43 @@ class GCSScheduleStorage(ScheduleStorage, ConfigurableClass):
             if len(keep) == len(page.ticks):
                 continue
             touched.append(_Page(page.key, page.generation, page.sel, keep))
-        # Merge neighbouring rewritten old pages while they fit in one page; never the newest.
-        merged: list[_Page] = []
-        dropped: list[_Page] = []
-        for page in touched:
-            if (
-                merged
-                and page.key != newest_key
-                and merged[-1].key != newest_key
-                and len(merged[-1].ticks) + len(page.ticks) <= PAGE_TICKS
-            ):
-                merged[-1].ticks.extend(page.ticks)
-                dropped.append(page)
+        # Compact: merge runs of neighbouring old pages (never the newest, which takes new
+        # ticks) while they fit in one page, so pages thinned by purges (a page of skipped ticks
+        # keeps its successes) do not pile up. Only pages that change are read or written.
+        new = {p.key: p for p in touched}
+        counts = {o.key: (_meta_of(o) or {}).get("n", 0) for o in infos}
+        counts.update({k: len(p.ticks) for k, p in new.items()})
+        gens = {o.key: o.generation for o in infos}
+        groups: list[list[str]] = []
+        for o in infos[:-1]:
+            if groups and sum(counts[k] for k in groups[-1]) + counts[o.key] <= PAGE_TICKS:
+                groups[-1].append(o.key)
             else:
-                merged.append(page)
-        for page in merged:
+                groups.append([o.key])
+        if newest_key in new:
+            groups.append([newest_key])
+        for group in groups:
+            if len(group) == 1 and group[0] not in new:
+                continue
+            loaded = self._load([o for o in infos if o.key in group and o.key not in new])
+            pages = [new.get(k) or loaded.get(k) for k in group]
+            if any(p is None for p in pages):
+                continue  # gone meanwhile; the next purge sees the new state
+            ticks = [t for p in pages for t in p.ticks]
+            first = group[0]
             try:
-                if not page.ticks and page.key != newest_key:
-                    self.store.delete(page.key)
-                    with self._lock:
-                        self._pages.pop(page.key, None)
+                if not ticks and first != newest_key:
+                    self.store.delete(first)
                 else:
-                    self._write_page(page, page.generation)
+                    gen = new[first].generation if first in new else gens[first]
+                    self._write_page(_Page(first, gen, pages[0].sel, ticks), gen)
             except PreconditionFailed:
                 continue  # written meanwhile; the next purge picks it up
-        for page in dropped:
-            self.store.delete(page.key)
+            for k in group[1:]:
+                self.store.delete(k)
             with self._lock:
-                self._pages.pop(page.key, None)
+                for k in group if not ticks else group[1:]:
+                    self._pages.pop(k, None)
 
     # ---- automation condition evaluations ----------------------------------------------
 
