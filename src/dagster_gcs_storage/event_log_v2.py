@@ -97,6 +97,7 @@ a cursor above one of them came from this process's own (possibly provisional) i
 from __future__ import annotations
 
 import atexit
+import gzip
 import json
 import logging
 import os
@@ -198,9 +199,11 @@ class _Container:
 
 
 def parse_container(key: str, data: bytes) -> tuple[dict, list[tuple[str, list[str]]]]:
-    """(header, [(source name, [raw line, ...]), ...]) of a compacted object's body. Lines are
-    ``[storage_id, serialized entry]``; header["sources"] rows are
+    """(header, [(source name, [raw line, ...]), ...]) of a compacted object's body (gzip).
+    Lines are ``<storage_id> TAB <serialized entry>``; header["sources"] rows are
     ``[base name, generation, min id, max id, lines]``, events grouped by source in that order."""
+    if data[:2] == b"\x1f\x8b":
+        data = gzip.decompress(data)
     lines = data.decode().splitlines()
     header = json.loads(lines[0])
     directory = key.rsplit("/", 1)[0] + "/"
@@ -492,8 +495,8 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
             sources.append(ObjectInfo(name, gen, meta))
             evs = []
             for line in lines:
-                sid, s = json.loads(line)
-                evs.append(_Ev(sid, deserialize_value(s, EventLogEntry)))
+                sid, s = line.split("\t", 1)
+                evs.append(_Ev(int(sid), deserialize_value(s, EventLogEntry)))
             events[name] = evs
         directory = o.key.rsplit("/", 1)[0] + "/"
         c = _Container(o.key, sources, events, [directory + k for k in header.get("replaces", [])])

@@ -11,8 +11,8 @@ Layout of a compacted run::
 
         line 1   {"compacted": 1, "sources": [[name, generation, min id, max id, lines], ...],
                   "replaces": [names of compacted objects it supersedes]}
-        then     [storage_id, serialized EventLogEntry], one per event, grouped by source in
-                 header order
+        then     <storage_id> TAB <serialized EventLogEntry>, one per event, grouped by
+                 source in header order; the whole body gzip-compressed
 
     Custom metadata ``dgs`` = {"c": 1, "n": events, "min": id, "max": id, "s": sources,
     "g0": oldest source generation, "g1": newest source generation}.
@@ -84,6 +84,7 @@ through the ``compaction/last`` object).
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import logging
@@ -322,11 +323,10 @@ class _Pass:
                 lines, ids = [], []
                 for i, line in enumerate(val[0].decode().splitlines()):
                     if line.startswith("["):
-                        sid = json.loads(line)[0]
+                        sid, entry = json.loads(line)
                     else:
-                        sid = generation_id(o.generation, i)
-                        line = json.dumps([sid, line])
-                    lines.append(line)
+                        sid, entry = generation_id(o.generation, i), line
+                    lines.append(f"{sid}\t{entry}")
                     ids.append(sid)
                 if not lines:
                     continue
@@ -346,8 +346,9 @@ class _Pass:
                 "sources": [sources[n][0] for n in order],
                 "replaces": sorted(o.key.rsplit("/", 1)[1] for o in conts),
             }
-            body = "\n".join([json.dumps(header, separators=(",", ":"))]
-                             + [line for n in order for line in sources[n][1]]) + "\n"
+            body = gzip.compress(("\n".join(
+                [json.dumps(header, separators=(",", ":"))]
+                + [line for n in order for line in sources[n][1]]) + "\n").encode(), 6)
             rows = [sources[n][0] for n in order]
             meta = {
                 "c": 1,
@@ -361,7 +362,7 @@ class _Pass:
             rep.events_compacted += meta["n"]
             if not self.dry_run:
                 try:
-                    store.write(target, body.encode(), if_generation_match=0,
+                    store.write(target, body, if_generation_match=0,
                                 metadata={META_KEY: json.dumps(meta, separators=(",", ":"))})
                     rep.compacted_written += 1
                     rep.bytes_written += len(body)
