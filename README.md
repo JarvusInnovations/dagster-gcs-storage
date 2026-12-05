@@ -32,11 +32,17 @@ Two layouts are selectable with `layout`:
   own segments and ids follow segment commit order. On real GCS a segment's generation is taken
   about 15 ms before its write completes, so a segment still being written can carry a lower id
   than one a reader has already listed (26 of 21,120 concurrent segments were seen that way; see
-  `RESULTS.md`, "Late segments"). Cursor reads therefore wait out a **settle window**
+  `RESULTS.md`, "Late segments"). Cursor reads wait out a **settle window**
   (`settle_seconds`, 0.5 s by default): they never return or pass a segment younger than that
-  against the server's clock, which costs a tail about that much latency. A process also notices
-  a segment that appears below a cursor it has passed, logs a warning and, for run tails, hands its
-  events to the next tail (`late_segments: deliver`). A full re-read always sees every event.
+  against the server's clock, which costs a tail about that much latency. That is the fast path.
+  Beyond it, each process remembers which segments its cursor reads have returned, per run and
+  event type filter and per global query shape. Every cursor read also looks `relist_seconds`
+  (600 s) of generation below its cursor for visible segments it has not returned, and returns
+  their events once, ahead of the in-order ones (`late_segments: deliver`; global reads hold them
+  until they have a new event to send them with). So within one process a tail misses nothing
+  that becomes visible up to 10 minutes late. A process that starts from an integer cursor has
+  only the settle window (see `RESULTS.md`, "Cursor reads without a time bound"). A full re-read
+  always sees every event.
 - **Storage ids are unique (v2): every segment claims its generation.** Two segments that commit
   in the same microsecond get the same GCS generation (63 of 120,000 segments written by 48
   concurrent writers, about 500 writes per second). After each segment write the writer creates
@@ -83,7 +89,8 @@ storage:
       flush_seconds: 2.0     # ... or when its oldest event is this old
       read_mode: buffer      # v2: buffer | flush (see "Supported model")
       settle_seconds: 0.5    # v2: cursor reads skip segments younger than this (0: off)
-      late_segments: deliver # v2: deliver | log, for segments seen below a passed cursor
+      late_segments: deliver # v2: deliver | log, for segments that appear below a passed cursor
+      relist_seconds: 600    # v2: how far below its cursor a cursor read looks for them
 ```
 
 The bucket is reached with Application Default Credentials. When `STORAGE_EMULATOR_HOST` is set,

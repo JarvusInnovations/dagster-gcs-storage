@@ -281,9 +281,21 @@ class GCSEventLogStorage(EventLogStorage):
         after = self._cursor_value(_cursor_id(f.after_cursor))
         before = self._cursor_value(_cursor_id(f.before_cursor))
         ids = {self._cursor_value(i) for i in f.storage_ids} if f.storage_ids else None
+        return self._match(f, self._filter_source(after), wipe_ts, after, before, ids)
+
+    @staticmethod
+    def _match(
+        f: EventRecordsFilter,
+        events: Sequence[_Ev],
+        wipe_ts: float | None,
+        after: int | None,
+        before: int | None,
+        ids: set[int] | None,
+    ) -> list[_Ev]:
+        """The events that match the filter, given its mapped cursors and id set."""
         parts = set(f.asset_partitions) if f.asset_partitions else None
         out = []
-        for e in self._filter_source(after):
+        for e in events:
             if e.event_type != f.event_type:
                 continue
             if f.asset_key is not None and e.asset_key != f.asset_key:
@@ -329,7 +341,8 @@ class GCSEventLogStorage(EventLogStorage):
             new_cursor = cursor
         else:
             new_cursor = EventLogCursor.from_storage_id(-1).to_string()
-        return EventRecordsResult(records, cursor=new_cursor, has_more=len(records) == limit)
+        # >= rather than ==: layout v2 can return late records beyond the limit
+        return EventRecordsResult(records, cursor=new_cursor, has_more=len(records) >= limit)
 
     def _asset_fetch(self, event_type, records_filter, limit, cursor, ascending):
         if isinstance(records_filter, AssetRecordsFilter):
@@ -597,8 +610,16 @@ class GCSEventLogStorage(EventLogStorage):
                     conn = self.get_records_for_run(run_id, cursor=cur)
                 except Exception:
                     continue
+                # Never move a cursor back: layout v2 can return late records (below the
+                # cursor) ahead of the others.
+                top = -1
+                if cur:
+                    parsed = EventLogCursor.parse(cur)
+                    if parsed.is_id_cursor():
+                        top = parsed.storage_id()
                 for rec in conn.records:
-                    c = EventLogCursor.from_storage_id(rec.storage_id).to_string()
+                    top = max(top, rec.storage_id)
+                    c = EventLogCursor.from_storage_id(top).to_string()
                     cb(rec.event_log_entry, c)
                     if cb in state["callbacks"]:
                         state["callbacks"][cb] = c

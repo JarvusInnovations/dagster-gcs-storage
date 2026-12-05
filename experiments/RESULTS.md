@@ -32,6 +32,10 @@ A test that errors in setup counts as failed.
 | 2026-12-04 | generation claims, emulator, READ_MODE=flush | 40 / 8 / 5 | 102 / 24 / 24 |
 | 2026-12-04 | generation claims, real GCS bucket | 40 / 8 / 5 | 101 / 25 / 24 |
 | 2026-12-04 | generation claims, real GCS bucket, READ_MODE=flush | 40 / 8 / 5 | 102 / 24 / 24 |
+| 2026-12-04 | cursor relist, emulator | 40 / 8 / 5 | 101 / 25 / 24 |
+| 2026-12-04 | cursor relist, emulator, READ_MODE=flush | 40 / 8 / 5 | 102 / 24 / 24 |
+| 2026-12-04 | cursor relist, real GCS bucket | 40 / 8 / 5 | 101 / 25 / 24 |
+| 2026-12-04 | cursor relist, real GCS bucket, READ_MODE=flush | 40 / 8 / 5 | 102 / 24 / 24 |
 <!-- scores:end -->
 
 ## Emulator check (`experiments/precondition_probe.py`, formerly `emulator_probe.py`)
@@ -1279,3 +1283,152 @@ times are 2 to 3 times the earlier ones because the real-GCS suites ran next to 
 run on a host that was swapping. `tests/test_claims.py` (7 tests, in-memory bucket) passes in every
 run. The smoke example (`examples/two_assets/smoke.py`) passed on both targets: 4 runs SUCCESS with
 16 / 18 / 21 / 23 events, 2 processes per multiprocess run, no timestamp inversion, no claim lost.
+
+## Cursor reads without a time bound (`event_log_v2.py`, `experiments/cursor_tail.py`)
+
+The settle window makes a cursor safe against the lateness that was measured (at most 203 ms),
+not against a segment that becomes listable later than the window. This section makes cursor
+reads in one process correct for any lateness up to a large, chosen stretch, and keeps the window
+as the fast path.
+
+### What was built
+
+- **Per scope, the segments returned.** A scope is a run with an event type filter
+  (`get_records_for_run` after an id cursor, ascending), or a global query shape
+  (`get_logs_for_all_runs_by_log_id` by event types; ascending `get_event_records` and `fetch_*`
+  after a cursor, by event type, asset key, partitions and timestamps). Each process keeps, per
+  scope, the names of the segments whose events its cursor reads have returned. The first cursor
+  read of a scope counts every segment at or below its cursor as returned: the caller had those
+  events from somewhere. At most 1,024 scopes are kept, least recently used dropped first.
+- **Every cursor read looks below its cursor.** It returns the settled, owned segments above the
+  cursor as before, and also every visible segment wholly at or below the cursor that the scope has
+  not returned and whose generation is within `relist_seconds` of the cursor's. Their events go
+  out once, ahead of the in-order records; the returned cursor stays the highest in-order id (it
+  never moves back). `late_segments: log` logs them instead.
+- **The stretch costs no request.** GCS lists by name, not generation, so a run read already lists
+  the whole run directory and a global read the whole `events/` prefix. Looking below the cursor
+  reads only the bodies of segments that turn out to be late.
+- **Global reads hand late events out only with an in-order one.** The auto-reexecution daemon
+  takes `max()` of the ids returned and asserts that it is above its cursor
+  (`_daemon/auto_run_reexecution/event_log_consumer.py:169`); a result of late events alone would
+  fail that check. So a global read holds late segments until a read that also has a new event.
+  Run reads return them at once.
+- **Fixes on the way.** `watch` polling (`event_log.py`) set each callback's cursor to the last
+  record's id, which would move it back when late records come first; it now keeps the maximum.
+  `fetch_*` results set `has_more` when late records take a page past its limit.
+
+### The stretch: 600 s
+
+The stretch only bounds what the process remembers (the names of returned segments within the
+stretch, per scope) and how deep it looks; it adds no latency and no listing. It has to exceed the
+longest time a segment can take from its generation to becoming listable. Measured: 203 ms at most
+in 21,120 writes. A write that has not committed after the client's request timeout (60 s by
+default in `google-cloud-storage`) has been given up by the writer, whose flush then fails and
+puts the events back; 600 s is ten times that. A segment that first appears deeper than the
+stretch is logged and not returned. At the measured write rates the per-scope memory is a few
+thousand names.
+
+### What holds across processes and after a restart
+
+Only the settle window. A fresh process has an integer cursor and no record of what was returned:
+it cannot tell a segment that appeared late below the cursor from one the previous process
+returned, so it counts everything at or below the cursor as returned (anything else would return
+duplicates). A segment that becomes listable later than the window after the previous process
+passed it, and after that process stopped, is not returned to a cursor reader. A full read without
+a cursor always returns it.
+
+Dagster's `default_run_scoped_event_tailer_offset` (event log storage hook, `base.py:943`, read
+by the step-delegating executor at `step_delegating_executor.py:88`) does not help across a
+restart either: the executor applies it by re-reading `offset` storage ids below its cursor and
+dropping ids it has in its in-memory `seen_storage_ids`, which a restart loses too, and it is used
+only by that executor (run workers that launch steps in separate processes), not by `watch`, the
+GraphQL log queries or any global reader. Within one run worker it would do what this change does
+for its own tail, in storage-id units (1 s of generation is 1e9 ids); this change covers every
+cursor reader in the process, so the hook is left at 0.
+
+Several independent tails of one scope inside one process (two GraphQL subscriptions to the same
+run in one webserver) share the scope's state, so a late segment goes to whichever reads first.
+
+### Which Dagster consumers tolerate late events out of id order
+
+Installed Dagster 1.13.31. "Late first" is the order this change returns them in.
+
+| consumer | read | how it uses the result | late events |
+| --- | --- | --- | --- |
+| step-delegating executor `_pop_events` (`step_delegating_executor.py:93`) | run, id cursor, all types | handles the events as a list, dedups by `seen_storage_ids`, next cursor = `conn.cursor` | tolerated |
+| `watch` / `watch_event_logs`, GraphQL run log subscription (`dagster_graphql/implementation/execution/__init__.py:293`) | run, id cursor | callback per record with a cursor | tolerated after the `watch` fix (cursor never moves back); the UI shows the event where it arrives, out of position until a reload |
+| GraphQL `logsForRun`, `eventConnection` (`fetch_runs.py:393`, `schema/pipelines/pipeline.py:867`) | run, cursor from the client | returns records and `conn.cursor` | tolerated; order within the page is not id order |
+| auto run reexecution daemon (`event_log_consumer.py:72`) | `get_logs_for_all_runs_by_log_id` | new cursor = `max(ids)`, must exceed the old one | tolerated because late events come only with an in-order one |
+| run status sensors (`run_status_sensor_definition.py`, `fetch_run_status_changes` ascending) | global, after cursor | updates the cursor to each record's id in turn | tolerated because late records come first, so the last record is the highest |
+| multi-asset sensors (`multi_asset_sensor_definition.py:453`, `:564`) | `fetch_materializations` ascending after the consumed id | keeps the newest record per partition in arrival order; pages with `result.cursor` | tolerated: a late (older) record comes first and is replaced by newer ones |
+| asset sensors (`asset_sensor_definition.py:124`) | `fetch_materializations` descending, limit 1 | the newest record only | not delivered (descending reads do not look below the cursor); matches what the sensor wants |
+| data version lookups (`_utils/caching_instance_queryer.py:481` `next_version_record`) | `fetch_observations` ascending after a cursor | returns the first record whose data version differs | tolerated in effect: it answers whether any newer version exists, but may name an older record |
+| automation and asset backfill high-water marks (`get_maximum_record_id`) | not a cursor read | treats every id below the mark as seen | not covered (daemon, out of scope here) |
+| queued run coordinator (`queued_run_coordinator_daemon.py:444`) | run, no cursor | counts enqueue events | unaffected |
+
+### End to end with injected lateness (`experiments/cursor_tail.py`)
+
+The natural lateness measured above is too rare (1 segment in 812) and too short (under the
+window) to test a mechanism meant for lateness beyond the window. So `cursor_tail.py` now injects
+it on the reader side: each tail's bucket store leaves 5% of the segments (picked per tail by a hash
+of the name) out of its listings for 2 s after it first lists them, keeping their generation, so
+that to that tail they become visible 2 s late, four times the window. Otherwise the experiment is
+the one in "Late segments": 8 writer processes, 60 one-event segments each per batch, 3 tail
+processes reading by cursor every 0.1 s (same_run: `get_records_for_run`; different_runs:
+`get_logs_for_all_runs_by_log_id`), 2 batches per scenario, every tail's ids checked against a
+full listing afterwards. After the writers finish, the parent writes one sentinel event a second
+(left out of the counts) until the tails stop, because a global read hands late events out only
+with a new one. "Returned late" counts events whose id was at or below the tail's cursor when it
+got them; "duplicates" counts ids a tail got twice.
+
+| target | settle s | relist s | scenario | segments | events x tails | returned in order | returned late | never returned | duplicates | segments hidden from tails |
+| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| emulator | 0.5 | 600 | same_run | 960 | 2,880 | 2,772 | 108 | **0** | 0 | 135 |
+| emulator | 0.5 | 600 | different_runs | 960 | 2,880 | 2,761 | 119 | **0** | 0 | 143 |
+| emulator | 0 | 600 | same_run | 960 | 2,880 | 2,746 | 134 | **0** | 0 | 134 |
+| emulator | 0 | 600 | different_runs | 960 | 2,880 | 2,739 | 141 | **0** | 0 | 143 |
+| emulator | 0.5 | 0 (off) | same_run | 960 | 2,880 | 2,749 | 0 | 131 | 0 | 148 |
+| emulator | 0.5 | 0 (off) | different_runs | 960 | 2,880 | 2,759 | 0 | 121 | 0 | 143 |
+| real GCS | 0.5 | 600 | same_run | 960 | 2,880 | 2,750 | 130 | **0** | 0 | 149 |
+| real GCS | 0.5 | 600 | different_runs | 960 | 2,880 | 2,770 | 110 | **0** | 0 | 140 |
+| real GCS | 0 | 600 | same_run | 960 | 2,880 | 2,727 | 153 | **0** | 0 | 155 |
+| real GCS | 0 | 600 | different_runs | 960 | 2,880 | 2,752 | 128 | **0** | 0 | 128 |
+| real GCS | 0.5 | 0 (off) | same_run | 960 | 2,880 | 2,731 | 0 | 149 | 0 | 169 |
+| real GCS | 0.5 | 0 (off) | different_runs | 960 | 2,880 | 2,759 | 0 | 121 | 0 | 153 |
+| emulator, `develop` library | 0.5 | - | same_run | 960 | 2,880 | 2,785 | 95 | **0** | 0 | 133 |
+| emulator, `develop` library | 0.5 | - | different_runs | 960 | 2,880 | 2,768 | 0 | **112** | 0 | 146 |
+
+Reading it:
+
+- **With the relist, no tail missed or repeated an event**, on both targets, with the window on
+  or off, in both scenarios (11,520 deliveries on each target): every segment a tail could not see when its cursor passed was returned once when it
+  appeared.
+- **Without it** (`relist_seconds: 0`, the window alone) the tails missed 121 to 149 events per
+  scenario on both targets: a window cannot cover lateness longer than itself.
+- **Against `develop`** (the same script run against the library before this change), run tails
+  already got every event: the late-segment detector delivered late run segments to the next run
+  tail in the process. Global tails missed 112, because global reads only logged them. So for
+  run-scoped tails this change adds the bound on memory, the per-filter scopes, late records
+  ahead of the in-order ones and the `watch` fix; for global cursor reads it is new.
+
+### Upstream suites and smoke
+
+| read mode | target | before (generation claims) | with this change | wall time |
+| --- | --- | --- | --- | ---: |
+| buffer | emulator | 40 / 8 / 5, 101 / 25 / 24 | 40 / 8 / 5, 101 / 25 / 24 | 144 s |
+| flush | emulator | 40 / 8 / 5, 102 / 24 / 24 | 40 / 8 / 5, 102 / 24 / 24 | 121 s |
+| buffer | real GCS | 40 / 8 / 5, 101 / 25 / 24 | 40 / 8 / 5, 101 / 25 / 24 | 588 s |
+| flush | real GCS | 40 / 8 / 5, 102 / 24 / 24 | 40 / 8 / 5, 102 / 24 / 24 | 596 s |
+
+The failing test ids are `develop`'s, name by name, in all four; no test changed outcome. The
+suites' cursor reads come from the writing process (its own segments are never late to it) or
+start a scope fresh, so the relist finds nothing in them. `tests/test_cursor_relist.py` (5 tests,
+in-memory bucket) covers a run tail returning a late segment once without moving its cursor back,
+`late_segments: log`, a segment beyond the stretch, global reads holding late events until a new
+one comes and ascending `get_event_records` putting them first, and a fresh reader with only an
+integer cursor returning nothing below it. Wall times are inflated by a loaded, swapping host.
+
+The smoke example passed on both targets: 4 runs SUCCESS with 16 / 18 / 21 / 23 events, 2
+processes per multiprocess run, no timestamp inversion, no late-segment warning; 36 / 41 / 40 / 44
+requests per job on the emulator and 37 / 42 / 41 / 46 on real GCS, read-back 51 and 55 (as with
+generation claims alone, within one request).
