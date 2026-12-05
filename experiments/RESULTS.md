@@ -53,6 +53,12 @@ storage (empty cells before that).
 | 2026-12-05 | status cache, emulator, READ_MODE=flush | 52 / 1 / 0 | 111 / 16 / 23 | 37 / 0 / 0 |
 | 2026-12-05 | status cache, real GCS bucket | 52 / 1 / 0 | 110 / 17 / 23 | 37 / 0 / 0 |
 | 2026-12-05 | status cache, real GCS bucket, READ_MODE=flush | 52 / 1 / 0 | 111 / 16 / 23 | 37 / 0 / 0 |
+| 2026-12-05 | compaction (PR 5), emulator | 52 / 1 / 0 | 110 / 17 / 23 | 37 / 0 / 0 |
+| 2026-12-05 | compaction, emulator, READ_MODE=flush | 52 / 1 / 0 | 111 / 16 / 23 | 37 / 0 / 0 |
+| 2026-12-05 | compaction, real GCS bucket | 52 / 1 / 0 | 110 / 17 / 23 | 37 / 0 / 0 |
+| 2026-12-05 | compaction, real GCS bucket, READ_MODE=flush | 52 / 1 / 0 | 111 / 16 / 23 | 37 / 0 / 0 |
+| 2026-12-05 | compaction, emulator, COMPACT_EAGER=1 | 52 / 1 / 0 | 110 / 17 / 23 | 37 / 0 / 0 |
+| 2026-12-05 | compaction, emulator, COMPACT_EAGER=1, READ_MODE=flush | 52 / 1 / 0 | 111 / 16 / 23 | 37 / 0 / 0 |
 <!-- scores:end -->
 
 ## Emulator check (`experiments/precondition_probe.py`, formerly `emulator_probe.py`)
@@ -901,7 +907,7 @@ Paths are in the installed `dagster` 1.13.31 package.
   and keeps every id final, at the cost of a write before reads in a writing process.
 - **SIGTERM hook only when the process has none**: never overrides Dagster's or the
   application's handler.
-- **Compaction (item 5) not done.**
+- **Compaction (item 5) not done** here; built later, see "Compaction" at the end.
 
 ## Late segments
 
@@ -1150,8 +1156,8 @@ same bucket and client host as before (shared, load average 13 to 60 on 8 cores 
   cursor leave it out, as if not yet written (its `flush()` has not returned). No marker and older
   than that: read as it is (its writer died between the write and the claim, or it predates
   markers).
-- **Repair.** `repair_unclaimed(min_age_seconds=3600)` (not called automatically; compaction is to
-  call it): for every segment older than the age, claim it if it has no marker; if another segment
+- **Repair.** `repair_unclaimed(min_age_seconds=3600)` (not called automatically; compaction, built
+  later, repairs the runs it compacts): for every segment older than the age, claim it if it has no marker; if another segment
   owns its generation, delete it when a listed segment replaces it (`re`), otherwise write it again
   under a new name in the same run directory, claim that and delete it.
 - **Markers are not deleted.** One object of about 100 bytes per segment, `gens/` grows with the
@@ -1708,3 +1714,312 @@ Suites: the event log suite's `test_store_and_wipe_cached_status` runs now (the 
 declares `can_write_cached_status`) and passes, so event log goes from 109 / 17 / 24 to
 110 / 17 / 23 (buffer) and 110 / 16 / 24 to 111 / 16 / 23 (flush), on the emulator and real GCS,
 with the same failing tests. Run and schedule storage unchanged (52 / 1 / 0, 37 / 0 / 0).
+
+## Compaction (`compaction.py`, `experiments/compaction.py`)
+
+A real deployment ran one job of 90 steps on the multiprocess executor and left 8,985 objects
+(6.2 MB) in its state bucket: thousands of small segments and one claim marker each, never
+merged or deleted. Every read lists by prefix, so listing cost and read latency grew with every
+run. Compaction folds a finished run into one object and deletes its segments and their
+markers, without changing anything a reader can observe.
+
+### What was built
+
+```
+events/YYYY/MM/DD/<run_id>/~c-<newest source generation>-<sources>-<hash>.jsonl   (gzip)
+    line 1   {"compacted":1,"sources":[[name,generation,min id,max id,lines],...],"replaces":[...]}
+    then     <storage_id> TAB <serialized EventLogEntry>, grouped by source
+    metadata dgs = {"c":1,"n":events,"min":id,"max":id,"s":sources,"g0":gen,"g1":gen}
+```
+
+- **Ids never change.** Every event keeps its storage id, written out on its line; the compacted
+  object's own generation is not used for ids. The sources keep their original names,
+  generations and id ranges.
+- **Reader rules.** A compacted object is expanded into its sources, which then look to every read
+  path exactly like the segments they were, so the claim, settle and cursor logic and the
+  per-process sets of returned segment names (all keyed by name) work unchanged. A listed segment
+  a compacted object names is skipped (readers prefer the compacted object); a compacted object
+  named by a newer one is skipped; overlapping compacted objects are merged by source name. If an
+  object listed is gone when its body is read, the read lists again (`relists`). Cursor reads do
+  not read compacted objects that lie wholly below the 600 s stretch they look at, and
+  `get_maximum_record_id` reads none (their metadata carries the highest id).
+- **Writing.** Per run directory: take the segments that own their generation (marker names them,
+  or no marker and the only segment with that generation in the pass's global listing); send
+  anything else (lost claim, shared generation) through `repair_unclaimed`'s repair and leave it
+  for a later pass; write the compacted object create-only under a name derived from the set of
+  source names; delete the markers of sources whose generation no other segment holds; delete the
+  replaced segments and compacted objects.
+- **Eligibility.** The run has finished (SUCCESS, FAILURE, CANCELED; `_runless` directories by
+  age alone) and its newest uncompacted segment is `min_age_seconds` old (default 600, at least
+  30). Directories a crashed or concurrent pass left half done are finished whatever their age.
+- **Who runs it.** `python -m dagster_gcs_storage compact` (one pass, JSON report, exit 1 if a
+  directory failed), `GCSDagsterStorage.compact()`, or `compact_interval_minutes` (off by default).
+- **Deletes.** `delete_events` (and so `delete_run`) deletes the run directory with its compacted
+  object, the claim markers of its segments and its `event-runs/` pointer; `wipe` deletes `gens/`
+  (markers first, so a segment written during a wipe keeps its marker) and `compaction/last`.
+
+### Why it is correct
+
+- **Concurrent readers.** A segment is deleted only after a compacted object holding its events
+  exists, and that object's name sorts after the segment's (`~` after every segment name; a newer
+  compacted object has a newer newest source or more sources than any it replaces, both
+  zero-padded). GCS listings are ordered by name and strongly consistent, so a listing that
+  reaches a segment's name before it was deleted reaches the compacted object's name after it was
+  written: every listing holds one, the other or both, and both is resolved by name, so no event
+  is missed or returned twice. A body read that finds the object gone lists again.
+- **Crashes.** Before the compacted write nothing has changed. After it, the run directory holds
+  a compacted object and segments it names; readers skip those, and the next pass finds them
+  covered and repeats the deletes, which are idempotent. Markers are deleted before segments, so a
+  crash during the segment deletes leaves no marker behind.
+- **Two compactors.** Each deletes an object only after its own compacted object, which holds
+  every event of that object, exists; by induction every event always sits in an object that is
+  not deleted. Same view: the same name, one create wins, the other gets 412 and goes on to the
+  same deletes. Different views (one saw a late segment the other did not): two compacted objects
+  whose sources overlap; readers merge them by source name and the next pass keeps the larger.
+  A compactor that finds a segment without a marker (another compactor just deleted it) takes it
+  by the global-listing rule and does not claim it again, so no marker is recreated.
+- **Markers.** A marker decides which of two segments that committed in the same microsecond owns
+  the generation. Generations are commit timestamps: no segment written later can get an old one.
+  Every segment with generation `g` is listable within the settle window of `g` (the assumption
+  the settle window and the readers' global-listing shortcut already rest on), and compaction
+  only takes segments at least 30 s old, so the pass's listing of every segment holds every
+  segment that will ever have `g`. If it shows no other, nothing can contest `g` and the marker
+  goes. If it shows another (an unrepaired loser in another run), the marker stays, so readers
+  of that run keep ignoring the loser; `tests/test_compaction.py` covers that case. The readers'
+  shortcut stays right after markers go: it counts the sources of compacted objects with the
+  listing's segments, a loser whose marker was kept still meets it, and a deleted marker's
+  generation has, by the argument above, no other segment. Markers kept this way (or kept
+  because the segment was younger than the window, possible only with the test-only age 0) are
+  removed when that run is compacted again, not before.
+- **Cursor re-list state.** The per-process "segments already returned" sets are keyed by segment
+  name and the sources keep their names, so a tail that returned none, some or all of the
+  replaced segments returns exactly the rest after the compaction, once; a segment that became
+  visible late and was compacted before the tail saw it is returned as late, once. Covered for run
+  tails and the global `get_logs_for_all_runs_by_log_id` tail.
+
+### Tests
+
+`tests/test_compaction.py` (16 tests, emulator and real GCS, plus the in-memory bucket of
+`test_claims.py` where generations can be forced):
+
+- every read method (run reads with and without cursors, offsets, limits, type filters and
+  paging; stats; global reads by id, type, cursor and limit; `get_maximum_record_id`; event
+  records by type, cursors, ids and partitions; `fetch_*` both directions with paging; asset
+  records, keys, latest materializations, materialized partitions with and without cursors,
+  latest ids and tags by partition, planned info and attempts, event tags; asset check history,
+  latest and summary) over 7 real runs (partitioned materializations with a check, an
+  observation, a failed step) returns the same records, ids and order before and after, from the
+  compacting process and a fresh one; a second pass changes nothing
+- the finished-status and age gates, and the 30 s floor
+- a crash right after the compacted write and after 3 and 12 deletes: reads unchanged in between,
+  the next pass finishes
+- two compactors at once with the same view, and with different views (one stalled between
+  reading and writing while the other also folded in a second late segment): overlapping
+  compacted objects read correctly, the next pass leaves one
+- tails that returned none, some or all of the replaced segments; a tail half way through a
+  run with a limit; a global tail holding a late event across the compaction
+- a reader whose listing is followed at once by the compaction deleting what it listed (lists
+  again, returns everything)
+- late events after compaction, compacted again; delete and wipe after compaction
+- a marker kept while a rival loser exists; the CLI (age floor, dry run) and the opportunistic
+  gate
+
+With `EVENT_ID_SCHEME=time` the equivalence and late-event tests pass too (that scheme writes
+no markers, so the marker assertion of the delete test does not apply).
+
+### The shape that hurt, on real GCS (`experiments/compaction.py`)
+
+Same bucket region and client host as above (shared host, load average 7 to 17 during these
+runs, so wall times are noisy; request counts are exact). Workload: the `wide` job of
+`experiments/compaction_defs.py`, 90 assets in 9 layers of 10 on the multiprocess executor (up to
+8 step processes at once, 91 processes in all), each step logging 30 lines and recording 30
+observations of its asset (an observation flushes at once); then the 21 runs of a 21-partition
+asset (one run per partition, in-process executor: the runs a 21-partition backfill launches).
+22 runs, 6,768 events; the 90-step run alone wrote 3,000 segments and as many markers with 9,411
+bucket requests in 372 s. Then a compaction pass through the CLI with `--min-age-seconds 60` (the
+script waits until the newest segment is 60 s old; the default 600 would only have meant a longer
+wait), and a second pass with nothing left to do.
+
+Objects and bytes per prefix:
+
+| prefix | objects before | objects after | bytes before | bytes after |
+| --- | ---: | ---: | ---: | ---: |
+| `events/` segments | 3,058 | 0 | 5,478,184 | 0 |
+| `events/` compacted objects | 0 | 22 | 0 | 261,154 |
+| `gens/` | 3,058 | 0 | 262,988 | 0 |
+| `assets/latest/` | 91 | 91 | 457,276 | 457,276 |
+| `runs/` | 22 | 22 | 30,808 | 30,808 |
+| `by-id/` | 22 | 22 | 220 | 220 |
+| `snapshots/` | 4 | 4 | 16,973 | 16,973 |
+| all | 6,255 | 161 | 6,246,449 | 766,431 |
+
+**6,255 objects to 161 (39 times fewer) and 6.2 MB to 0.77 MB.** The event log went from 6,116
+objects (5.7 MB) to 22 objects (0.26 MB; compacted bodies are gzip). What is left is one object
+per run in each of `events/`, `runs/` and `by-id/`, one latest document per asset, and the
+snapshots. The emulator gave the same counts (3,019 segments; the number varies with flush
+timing).
+
+Reads, cold (a fresh storage object, nothing cached: what a Cloud Run instance started from zero
+pays) and warm (the same object again):
+
+| call | before: cold requests / ms | after: cold requests / ms | before: warm requests / ms | after: warm requests / ms |
+| --- | --- | --- | --- | --- |
+| open the 90-step run's logs (`get_records_for_run`, 6,306 events) | 2,981 / 18,128 | **3 / 2,356** | 3 / 519 | 1 / 71 |
+| runs list (`get_run_records(limit=25)`) | 26 / 748 | 26 / 825 | 4 / 147 | 4 / 167 |
+| an asset's materialization history (`fetch_materializations(daily, limit=25)`) | 3,063 / 18,165 | **24 / 3,896** | 5 / 625 | 2 / 100 |
+| `get_maximum_record_id` | 4 / 867 | **1 / 318** | 4 / 596 | 1 / 67 |
+| every event of every run (`get_logs_for_all_runs_by_log_id`) | 3,062 / 16,178 | **23 / 3,675** | 4 / 667 | 1 / 166 |
+| run tail poll, nothing new (`get_records_for_run` after the last id) | 3 / 549 | **1 / 104** | 3 / 527 | 1 / 123 |
+| global tail poll, nothing new (`get_logs_for_all_runs_by_log_id` after the max) | 4 / 628 | **1 / 109** | 4 / 637 | 1 / 116 |
+
+Every read returned the same records, ids and order before and after (checked by the script for
+the run read, the materialization history and the global read). Reading it:
+
+- **Requests fall about 130 times for anything that reads the event history cold**: opening the
+  big run's logs is 3 requests (run pointer, run listing, one compacted object) instead of 2,981,
+  and 2.4 s instead of 18 s. Most of what is left of the 2.4 s is decompressing and deserializing
+  6,306 events on a loaded host, not the bucket.
+- **Every listing of the event log shrinks** with the object count: polls that list (tails,
+  `get_maximum_record_id`, the daemon's run-status and asset sensors) need one listing page
+  instead of 3 or 4 (GCS pages at 1,000 objects), so a warm poll falls from about 0.55 s to about
+  0.1 s. Before compaction this cost grows with every run; after, with the number of runs (one
+  object each), 1,000 runs per page.
+- **The runs list does not change**: run objects were already one per run.
+
+Emulator, same script (local, so latency is mostly CPU): open the run's logs cold 2,938 requests
+/ 15.1 s before, 3 / 1.7 s after; materialization history 3,021 / 15.8 s, 24 / 2.3 s; every event
+of every run 3,020 / 17.0 s, 23 / 2.7 s; tail polls 1 request before and after (the emulator
+pages larger listings).
+
+**The compaction pass itself**, real GCS: 9,249 requests, 48 s for 22 runs and 3,058 segments
+(about 3 requests per segment: read it, delete it, delete its marker; plus per run a marker
+listing and the compacted write), 261 KB written. A second pass with nothing to do: **1 request**
+(the listing of `events/`, 161 objects), 0.3 s.
+
+### Global reads by date: no per-day object (item 6)
+
+After compaction a cold global read (every event, an asset's history through `_all_events`) is 1
+listing of `events/` plus one GET per run, read in parallel (16 at a time): 23 requests for 22
+runs above. A per-day merged object would cut the GETs to one per day, but not the bytes to
+download and deserialize, which is where the 3.7 s went; and it needs a second, cross-run merge
+with its own crash and race rules. For the target (runs on demand or a few times a day) one
+object per run is enough; a deployment with thousands of runs pays one GET per run on a cold
+global read, which is the point to revisit (an index per asset would serve the asset pages better
+than one per day). `get_maximum_record_id` and cursor polls already read no compacted object (the
+id range is in its metadata, and cursor reads skip objects wholly below the 600 s stretch), so
+they cost one listing whatever the history.
+
+### Who runs it, and what the opportunistic mode costs (item 7)
+
+- **Scheduled job (recommended for a deployment that scales to zero):** `python -m
+  dagster_gcs_storage compact` reads the storage from `$DAGSTER_HOME/dagster.yaml` (or `--bucket`
+  and `--prefix`), runs one pass and exits; for example a Cloud Run job started daily by Cloud
+  Scheduler. Cost per run when there is nothing to do: one listing page per 1,000 event objects.
+- **Opportunistic (`compact_interval_minutes`, off by default):** chosen trigger: run-list queries
+  (`get_runs`, `get_run_records`, `get_runs_count`, ...), which the daemon's run queue makes every
+  few seconds and the webserver's runs pages make on every visit, and which run workers rarely
+  make. A query starts a pass in a background thread at most once per interval per process; the
+  pass first reads `compaction/last` (1 request) and goes ahead only if that object is older than
+  the interval and it wins a compare-and-swap rewriting it (1 more), so across processes passes
+  run about once per interval. With nothing to compact a pass is then 1 listing: **3 requests per
+  interval for the process that runs it and 1 for every other process** (at a 60-minute interval
+  that is about 72 requests a day, against about 130,000 for an idle daemon). The first pass after
+  a run finishes costs about 3 requests per segment of that run (9,249 for the 90-step run above),
+  spread over a background thread. Off by default because it adds requests and background deletes
+  to processes that should be cheap at rest, and because a webserver that scales to zero may never
+  be up when a run is old enough; the scheduled job does not have either problem.
+
+### Daemon demo: compaction while the webserver and the daemon run
+
+`experiments/daemon_demo.py` has a `compact` phase at the end: it counts objects per prefix, runs
+the CLI against the instance (`--min-age-seconds 30`, 35 s after the last run) while the webserver
+and the daemon keep running, counts again, and checks through GraphQL that the logs of every run
+that had finished, and the asset's partition stats, read the same.
+
+### Upstream suites and smoke
+
+| read mode | target | before (develop) | with compaction | wall time |
+| --- | --- | --- | --- | ---: |
+| buffer | emulator | 52 / 1 / 0, 110 / 17 / 23, 37 / 0 / 0 | the same | 138 s |
+| flush | emulator | 52 / 1 / 0, 111 / 16 / 23, 37 / 0 / 0 | the same | 281 s |
+| buffer | real GCS | 52 / 1 / 0, 110 / 17 / 23, 37 / 0 / 0 | the same | 537 s |
+| flush | real GCS | 52 / 1 / 0, 111 / 16 / 23, 37 / 0 / 0 | the same | 490 s |
+| buffer, every run compacted before every read (`COMPACT_EAGER=1`) | emulator | | the same | 97 s |
+| flush, `COMPACT_EAGER=1` | emulator | | the same | 160 s |
+
+Cells are run storage, event log, schedule storage. The failing tests are `develop`'s, name by
+name, in all six; no upstream test changed outcome. `COMPACT_EAGER=1` (storage config
+`compact_eager`, tests only) compacts every run directory before every read of the event log,
+whatever the run's status and age (only segments whose marker already names them are taken, so
+a writer between its write and its claim is never raced), so the suites read compacted objects,
+compacted objects with late segments beside them, and repeated re-compactions: nothing broke.
+`tests/test_compaction.py` passes on the emulator and real GCS in both modes (16 tests; one of
+them, the CLI dry run, first failed on the emulator in flush mode because the slow host had let
+the first run age past the 30 s it checked; the assertion now allows for that).
+
+The smoke example passed on both targets: 4 runs SUCCESS with 16 / 18 / 21 / 23 events, 2
+processes per multiprocess run, no timestamp inversion; 36 / 40 / 41 / 47 requests per job on the
+emulator and 37 / 43 / 43 / 48 on real GCS (the write path is unchanged; within a few requests
+of the earlier runs).
+
+Daemon demo, all phases (21-partition backfill through the BackfillDaemon, a sensor and an
+every-minute schedule still running, an asset check run), then the `compact` phase:
+
+| target | pass | run directories compacted | segments and markers deleted | left: too young / not finished | objects, all prefixes | finished runs' logs and partition stats |
+| --- | --- | ---: | ---: | --- | --- | --- |
+| real GCS | 16.2 s, 584 requests | 24 of 26 | 170 + 170 | 2 / 0 | 568 -> 280 | unchanged (24 runs) |
+| emulator, `backfill checks compact` only | 14.2 s, 536 requests | 22 of 23 | 156 + 156 | 1 / 0 | 402 -> 118 | unchanged (22 runs) |
+| emulator, all phases | 6.7 s, 584 requests | 24 of 26 | 170 + 170 | 2 / 0 | 550 -> 256 | unchanged (24 runs) |
+
+The directories left are the schedule's newest runs and the runless events the daemon keeps
+writing (a `_runless` directory is compacted once it has been quiet for the age). The webserver
+and the daemon logged no traceback, and every daemon stayed healthy. A first emulator run of all
+phases reported "changed": the check compared the runs list, and the schedule had started a run
+during the phase; the check now compares the runs that had finished before the pass, and the
+emulator re-runs (above and all phases, below) pass.
+
+### Other prefixes (item 8)
+
+Objects per prefix after the workloads above (real GCS; the compaction experiment and the daemon
+demo), and how each grows:
+
+| prefix | after the experiment | after the demo | grows with | bounded by |
+| --- | ---: | ---: | --- | --- |
+| `events/` | 22 | 24 + segments of runs not yet compacted | runs | compaction: 1 object per run |
+| `gens/` | 0 | markers of runs not yet compacted | segments | compaction deletes them (kept ones: see "Markers") |
+| `runs/`, `by-id/` | 22, 22 | 25, 25 | runs | run deletion only (as in SQL storages) |
+| `event-runs/` | 0 | 0 | runs with events and no run record | now deleted with the run's events (was left behind) |
+| `assets/latest/`, `assets/status/` | 91, 0 | 3, 1 | asset keys | number of assets |
+| `assets/wipes/` | 0 | 0 | wiped asset keys | number of assets |
+| `snapshots/` | 4 | 7 | distinct job and execution plan snapshots | code versions, not runs |
+| `backfills/` | 0 | 1 | backfills | backfill deletion only |
+| `schedules/instigators/`, `schedules/tick-slots/` | | 2, 2 | schedules and sensors | number of instigators |
+| `schedules/ticks/` | | 2 | ticks | retention purge, pages of 100 ("Tick volume": 30 objects for a 30 s sensor) |
+| `schedules/evaluations/` | | 0 | automation evaluations | `purge_asset_evaluations` |
+| `daemons/heartbeats/` | | 6 | | one per daemon type |
+| `kv/`, `meta/`, `compaction/` | | 0 to a few | | fixed keys |
+
+Fixed here: `delete_events` (so `delete_run`) left the claim markers of the deleted segments and
+the run's `event-runs/` pointer behind; `wipe` left every marker. Both now delete them. What
+remains unbounded is per run or per backfill (3 objects per compacted run: run object, pointer,
+compacted events), which is the history itself and is only removed by deleting runs, as with the
+SQL storages. Outside this package: dagster-gcp's compute log manager writes objects per step
+(not used in these runs) and IO managers write per output; neither is compacted here.
+
+### Limits and open points
+
+- **Kept markers stay until the run is compacted again.** A marker kept because another segment
+  had the same generation (an unrepaired loser elsewhere; about 1 segment in 6,000 at high write
+  rates) is not revisited unless that run gets late events. Harmless, one small object each.
+- **A run deleted while a pass compacts it** can get its compacted object back (the pass read
+  the segments before the delete and writes after it). Rare (deletes are manual) and visible as a
+  run directory with no run record; a later `delete_events` removes it.
+- **Repair's own rewrite is not covered by the ordering argument.** `repair_unclaimed` writes a
+  losing segment's events again under a writer-style name and then deletes the loser; that name
+  can sort before the loser's, so one unlucky listing could miss both for an instant. The loser is
+  ignored by readers anyway (its marker names another segment), so only the rewrite matters, and
+  it exists before the delete. Unchanged by this work.
+- **The pass reads every segment it compacts and deletes it and its marker**: about 3 requests per
+  segment once per run, 9,249 for the 90-step run. Batch deletes (the JSON API batch endpoint)
+  would cut the delete requests' latency, not their count.
+- **Global reads still read one object per run** cold (see item 6); no per-day object.

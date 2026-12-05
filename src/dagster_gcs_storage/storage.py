@@ -17,6 +17,10 @@
           settle_seconds: 0.5      # v2: cursor reads skip segments younger than this
           late_segments: deliver   # v2: deliver | log (segments seen below a passed cursor)
           relist_seconds: 600      # v2: how far below a cursor reads look for late segments
+          compact_interval_minutes: 0     # v2: >0 starts a compaction pass from a process that
+                                          # lists runs, at most once per this many minutes
+          compact_min_age_seconds: 600    # v2: compact a finished run once its newest segment
+                                          # is this old
 """
 
 from __future__ import annotations
@@ -28,6 +32,7 @@ from dagster._core.storage.base_storage import DagsterStorage
 from dagster._serdes import ConfigurableClass, ConfigurableClassData
 
 from dagster_gcs_storage.bucket import BucketStore, GCSBucketStore
+from dagster_gcs_storage.compaction import DEFAULT_MIN_AGE_SECONDS, Opportunist, compact
 from dagster_gcs_storage.event_log import GCSEventLogStorage
 from dagster_gcs_storage.event_log_v2 import (
     DEFAULT_RELIST_SECONDS,
@@ -58,12 +63,16 @@ class GCSDagsterStorage(DagsterStorage, ConfigurableClass):
         settle_seconds: float = DEFAULT_SETTLE_SECONDS,
         late_segments: str = "deliver",
         relist_seconds: float = DEFAULT_RELIST_SECONDS,
+        compact_interval_minutes: float = 0.0,
+        compact_min_age_seconds: float = DEFAULT_MIN_AGE_SECONDS,
+        compact_eager: bool = False,
         inst_data: ConfigurableClassData | None = None,
         store: BucketStore | None = None,
     ) -> None:
         self._inst_data = inst_data
         self.store = store or GCSBucketStore(bucket=bucket, prefix=prefix, project=project)
         self.layout = layout
+        self.compactor: Opportunist | None = None
         self._run_storage: GCSRunStorage
         self._event_log_storage: GCSEventLogStorage
         if layout == "v2":
@@ -80,6 +89,14 @@ class GCSDagsterStorage(DagsterStorage, ConfigurableClass):
                 late_segments=late_segments,
                 relist_seconds=relist_seconds,
             )
+            self._event_log_storage.compact_eager = compact_eager  # tests only
+            if compact_interval_minutes and compact_interval_minutes > 0:
+                self.compactor = Opportunist(
+                    self._event_log_storage, self._run_storage,
+                    interval_seconds=compact_interval_minutes * 60,
+                    min_age_seconds=compact_min_age_seconds,
+                )
+                self._run_storage.on_list = self.compactor.poke
         elif layout == "v1":
             self._run_storage = GCSRunStorage(self.store)
             self._event_log_storage = GCSEventLogStorage(
@@ -112,6 +129,12 @@ class GCSDagsterStorage(DagsterStorage, ConfigurableClass):
             "relist_seconds": Field(
                 float, is_required=False, default_value=DEFAULT_RELIST_SECONDS
             ),
+            "compact_interval_minutes": Field(float, is_required=False, default_value=0.0),
+            "compact_min_age_seconds": Field(
+                float, is_required=False, default_value=DEFAULT_MIN_AGE_SECONDS
+            ),
+            # tests only: compact every run before every event read (age 0, any status)
+            "compact_eager": Field(bool, is_required=False, default_value=False),
         }
 
     @classmethod
@@ -138,6 +161,10 @@ class GCSDagsterStorage(DagsterStorage, ConfigurableClass):
     @property
     def schedule_storage(self) -> GCSScheduleStorage:
         return self._schedule_storage
+
+    def compact(self, **kwargs):
+        """One compaction pass over this storage (``compaction.compact``)."""
+        return compact(self, **kwargs)
 
     def dispose(self) -> None:
         self._event_log_storage.dispose()  # flushes buffered events first

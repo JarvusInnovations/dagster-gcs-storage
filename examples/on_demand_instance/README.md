@@ -28,3 +28,9 @@ Runs start as subprocesses of the code server (`DefaultRunLauncher`), so the cod
 Cloud Run service needs CPU allocated outside requests and a request timeout longer than the
 longest run. What the backend supports and what it does not is listed in the top-level README,
 "What a deployment needs".
+
+**Compaction**: every finished run leaves many small event segments and claim markers until it
+is compacted. Run `python -m dagster_gcs_storage compact` as a Cloud Run job with the same image
+and `DAGSTER_HOME` (Cloud Scheduler, for example once a day), or set `compact_interval_minutes`
+under the storage config so that a process that is up anyway (the daemon) compacts from time to
+time. See "Compaction" in the top-level README.

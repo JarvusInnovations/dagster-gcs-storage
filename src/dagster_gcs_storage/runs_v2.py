@@ -211,6 +211,9 @@ class GCSRunStorageV2(GCSRunStorage):
 
     def __init__(self, store: BucketStore, locator: RunLocator | None = None) -> None:
         self.locator = locator or RunLocator(store)
+        #: called at the start of every run list query (``compact_interval_minutes``: starts an
+        #: opportunistic compaction pass in the background, at most once per interval)
+        self.on_list = None
         super().__init__(store)
 
     # ---- object helpers -----------------------------------------------------------------
@@ -333,6 +336,8 @@ class GCSRunStorageV2(GCSRunStorage):
         ascending: bool = False,
         bucket_by=None,
     ) -> list[_RunRow]:
+        if self.on_list is not None:
+            self.on_list()
         filters = filters or RunsFilter()
         if filters.run_ids:
             return super()._select(filters, cursor, limit, order_by, ascending, bucket_by)

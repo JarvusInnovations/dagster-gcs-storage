@@ -53,7 +53,8 @@ Two layouts are selectable with `layout`:
   per segment and one marker listing per read of a run that has new segments from other
   processes; see `RESULTS.md`, "Generation claims". A writer killed between losing a claim and
   rewriting leaves a segment that readers ignore until `repair_unclaimed()` (not run
-  automatically) writes it again. Markers are never deleted by the backend yet.
+  automatically; compaction does it for the runs it compacts) writes it again. Compaction deletes
+  the markers of the segments it replaces (see "Compaction").
 - **Buffered events (v2).** Each process buffers events and writes them every `flush_events`
   events or `flush_seconds` seconds (50 and 2 s by default). Run status changes, step terminal
   events (success, failure, skip, retry) and asset materializations, observations and failed
@@ -70,8 +71,9 @@ Two layouts are selectable with `layout`:
   run` drives backfills, schedules and sensors and the UI shows daemon health. A daemon that is
   up polls the bucket continuously; see `RESULTS.md`, "Daemon gaps". No concurrency pools.
 - Reads list objects and filter in memory. v2 sorts and filters runs from listing metadata and
-  reads only the run bodies it returns; event history queries still list every segment. That is
-  fine for hundreds or a few thousand runs, not for high-volume deployments.
+  reads only the run bodies it returns; event history queries list every segment, or one
+  compacted object per run once runs are compacted. That is fine for hundreds or a few thousand
+  runs, not for high-volume deployments.
 
 ## What a deployment needs
 
@@ -124,6 +126,9 @@ instance config. What this backend now covers, and what it does not:
 - Waking the daemon for a schedule: the daemon is not a request-driven server, so something
   outside Dagster has to start it before a schedule is due (for example Cloud Scheduler starting a
   Cloud Run job that runs `dagster-daemon run` for a while).
+- Compaction: a scheduled job that runs `python -m dagster_gcs_storage compact` (see
+  "Compaction"), or the opt-in `compact_interval_minutes`. Without either, every finished run
+  keeps its segments and claim markers.
 
 ## Configuration
 
@@ -145,6 +150,8 @@ storage:
       settle_seconds: 0.5    # v2: cursor reads skip segments younger than this (0: off)
       late_segments: deliver # v2: deliver | log, for segments that appear below a passed cursor
       relist_seconds: 600    # v2: how far below its cursor a cursor read looks for them
+      compact_interval_minutes: 0    # v2: >0 compacts from a process that lists runs (see "Compaction")
+      compact_min_age_seconds: 600   # v2: compact a finished run once its newest segment is this old
 ```
 
 The bucket is reached with Application Default Credentials. When `STORAGE_EMULATOR_HOST` is set,
@@ -153,6 +160,41 @@ the client talks to that emulator with anonymous credentials instead. Writes rat
 
 Asset outputs are not Dagster storage: to keep them in the bucket too, use a GCS IO manager such
 as dagster-gcp's `GCSPickleIOManager` (the smoke example does).
+
+## Compaction
+
+Every flush writes a small segment and a claim marker, so a finished run leaves many small
+objects (a 90-step multiprocess run: about 4,500 segments and 4,500 markers), and every read
+that lists them pays for them. Compaction folds a finished run into one object and deletes its
+segments and markers. Readers see exactly the same events, storage ids and order before, during
+and after (`src/dagster_gcs_storage/compaction.py` has the layout, the reader rules and why
+concurrent readers, crashes and two compactors at once are safe; `RESULTS.md`, "Compaction", the
+measurements).
+
+A run is compacted once it has finished (SUCCESS, FAILURE, CANCELED) and its newest segment is
+`min_age_seconds` old (default 600 s, at least 30 s): the daemon and the webserver can still add
+events to a run shortly after it ends. Events that arrive later still work; they sit beside the
+compacted object until a later pass folds them in. A pass is safe at any time, next to running
+writers and readers and other passes.
+
+Run it in a deployment as a scheduled job (one pass, then exit):
+
+```bash
+python -m dagster_gcs_storage compact                     # storage from $DAGSTER_HOME/dagster.yaml
+python -m dagster_gcs_storage compact --bucket my-bucket --prefix dagster [--min-age-seconds 600] [--dry-run]
+```
+
+for example a Cloud Run job with the same image and `DAGSTER_HOME` as the code server, started
+by Cloud Scheduler once a day or after the pipeline's usual run time. It prints a JSON report
+and exits 1 if a run directory failed (the next pass retries it). From Python:
+`GCSDagsterStorage.compact(min_age_seconds=600)` or
+`dagster_gcs_storage.compaction.compact_event_log(event_log_storage, run_storage)`.
+
+Or, in a deployment that has a process up anyway, set `compact_interval_minutes`: a process
+that lists runs (the daemon's run queue, the webserver's runs page) starts a pass in a
+background thread at most once per interval, and across processes about once per interval (a
+compare-and-swap on `compaction/last`). It is off by default because it adds requests to
+processes that should be cheap at rest; see `RESULTS.md`, "Compaction", for what a pass costs.
 
 ## Layout in the bucket
 
@@ -169,7 +211,9 @@ assets/wipes/<asset key>                     asset wipe tombstones
 assets/status/<asset key>                    partition status cache value per asset
 snapshots/<snapshot_id>                      job and execution plan snapshots, content-addressed
 kv/<key>                                     daemon cursor key-value pairs
+events/YYYY/MM/DD/<run_id>/~c-<g>-<n>-<hash>.jsonl  compacted run: replaces the run's segments, ids kept
 gens/<generation>                            claim marker: names the segment that owns the generation
+compaction/last                              when the last opportunistic compaction pass started
 backfills/<backfill_id>.json                 one object per backfill; filter columns in custom metadata
 schedules/instigators/<selector_id>.json     schedule and sensor state
 schedules/tick-slots/<nnnn>                  tick id slot claimed by one schedule or sensor
@@ -179,7 +223,8 @@ daemons/heartbeats/<daemon type>             latest heartbeat per daemon
 ```
 
 `YYYY/MM/DD` is the UTC date the run was added; a run that runs past midnight keeps its events
-under that date. An event's `storage_id` is `generation(segment) * 1000 + line`.
+under that date. An event's `storage_id` is `generation(segment) * 1000 + line`. A compacted
+object writes each event's storage id out, so ids do not change when a run is compacted.
 
 Layout v1:
 
@@ -231,10 +276,12 @@ uv run python examples/two_assets/smoke.py       # v2 F: end-to-end materializat
 uv run python experiments/webserver_walk.py      # v2 G: read-only webserver queried through GraphQL
 uv run python experiments/daemon_demo.py         # webserver + daemon driven over GraphQL (backfill, ...)
 uv run python experiments/tick_cost.py 2 1       # sensor tick volume: requests per tick, tick objects
+uv run python experiments/compaction.py 60       # 90-step run + 21 runs, compacted: objects and read costs
 
-# Suites with the old layout, or v2 flushing before reads:
+# Suites with the old layout, v2 flushing before reads, or every run compacted before each read:
 LAYOUT=v1 uv run pytest -n 8
 READ_MODE=flush uv run pytest -n 8
+COMPACT_EAGER=1 uv run pytest -n 8
 ```
 
 ## License

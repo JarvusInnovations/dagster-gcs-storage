@@ -19,6 +19,10 @@ Phases (default: all of them, in this order):
 - ``partitions``: after ``backfill``, restart the webserver (a cold process, as after Cloud Run
   scales it from zero) and read the partitioned asset's status (``assetNodeOrError`` with
   ``assetPartitionStatuses`` and ``partitionStats``) three times, counting bucket requests.
+- ``compact``: count objects per prefix, run ``python -m dagster_gcs_storage compact`` against
+  the instance while the webserver and the daemon keep running, count again, and check that the
+  logs of every run that had finished and the asset's partition status read the same through
+  GraphQL (the schedule from ``schedule`` keeps starting runs meanwhile).
 
 Every phase ends with the daemon health the UI shows. Instance: examples/daemon_demo
 (dagster.yaml.template rendered into a temporary DAGSTER_HOME, QueuedRunCoordinator, in-process
@@ -49,7 +53,7 @@ from dagster_gcs_storage.testing import bucket_for, delete_prefix, session_prefi
 ROOT = Path(__file__).resolve().parent.parent
 DEMO = ROOT / "examples" / "daemon_demo"
 ASSET = "grid_asset"
-PHASES = ["backfill", "schedule", "checks", "partitions"]
+PHASES = ["backfill", "schedule", "checks", "partitions", "compact"]
 STUB_RE = re.compile(r"(GCS\w+Storage\w*)\.(\w+): ([^\n\"]+)")
 
 
@@ -454,6 +458,70 @@ class Demo:
                 f"{attempt}: {n} webserver requests, {ms:.0f} ms; "
                 f"{d['assetNodeOrError']['partitionStats']}"
             )
+
+    def inventory(self) -> dict[str, int]:
+        from dagster_gcs_storage.testing import client
+
+        out: collections.Counter = collections.Counter()
+        root = f"{self.prefix}/dagster/"
+        for b in client().list_blobs(self.bucket, prefix=root):
+            parts = b.name[len(root):].split("/")
+            if parts[0] == "events":
+                kind = "events/ (compacted)" if parts[-1].startswith("~c-") else "events/ (segments)"
+            elif parts[0] in ("assets", "schedules", "daemons"):
+                kind = "/".join(parts[:2]) + "/"
+            else:
+                kind = parts[0] + "/"
+            out[kind] += 1
+        return dict(sorted(out.items()))
+
+    def run_logs(self) -> dict:
+        runs = self.gql("{ runsOrError { ... on Runs { results { runId status } } } }")
+        out = {}
+        for r in runs["runsOrError"]["results"]:
+            d = self.gql(
+                """query($r: ID!) { logsForRun(runId: $r) { ... on EventConnection {
+                     events { __typename ... on MessageEvent { message timestamp } } } } }""",
+                {"r": r["runId"]},
+            )
+            out[r["runId"]] = (r["status"], json.dumps(d["logsForRun"]["events"]))
+        return out
+
+    def phase_compact(self) -> None:
+        self.say("\n## compaction while the webserver and the daemon run")
+        before_inv = self.inventory()
+        before = self.run_logs()
+        q = """query($k: AssetKeyInput!) { assetNodeOrError(assetKey: $k) { ... on AssetNode {
+             partitionStats { numMaterialized numPartitions numFailed numMaterializing } } } }"""
+        stats_before = self.gql(q, {"k": {"path": [ASSET]}})
+        time.sleep(35)  # every run's newest segment past the 30 s minimum age
+        t = time.time()
+        p = subprocess.run(
+            [sys.executable, "-m", "dagster_gcs_storage", "compact", "--min-age-seconds", "30"],
+            env={**self.env, "PYTHONPATH": ""}, capture_output=True, text=True,
+        )
+        if p.returncode:
+            raise RuntimeError(f"compact failed: {p.stderr[-2000:]}")
+        rep = json.loads(p.stdout)
+        self.say(f"compaction pass: {time.time() - t:.1f} s, {rep['requests']} requests, "
+                 f"{rep['compacted']} of {rep['dirs']} run directories compacted, "
+                 f"{rep['segments_replaced']} segments and {rep['markers_deleted']} markers "
+                 f"deleted, {rep['markers_kept']} kept, {rep['waiting_young']} too young, "
+                 f"{rep['waiting_status']} not finished, errors {rep['errors']}")
+        after_inv = self.inventory()
+        self.say("objects per prefix, before -> after:")
+        for k in sorted(set(before_inv) | set(after_inv)):
+            self.say(f"- `{k}` {before_inv.get(k, 0)} -> {after_inv.get(k, 0)}")
+        self.say(f"- all {sum(before_inv.values())} -> {sum(after_inv.values())}")
+        after = self.run_logs()
+        # The schedule keeps starting runs: compare the runs that had finished before the pass.
+        done = {r for r, (st, _) in before.items() if st in ("SUCCESS", "FAILURE", "CANCELED")}
+        same = (all(after.get(r) == before[r] for r in done)
+                and stats_before == self.gql(q, {"k": {"path": [ASSET]}}))
+        self.say(f"logs of the {len(done)} runs finished before the pass and the partition "
+                 f"stats unchanged: {same} ({len(after)} runs now)")
+        if not same:
+            raise RuntimeError("reads changed across compaction")
 
     def health(self) -> None:
         d = self.gql(

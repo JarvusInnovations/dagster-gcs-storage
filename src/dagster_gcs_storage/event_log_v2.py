@@ -9,6 +9,10 @@ Layout under the configured prefix:
         creation date from its ``by-id/`` pointer, so a run that spans midnight stays under one
         date. <run dir> is the run id, or "_runless" (dated by flush) for events with no run.
         Custom metadata ``dgs`` = {"n": lines[, "min": id, "max": id]}.
+    events/YYYY/MM/DD/<run dir>/~c-<generation>-<count>-<hash>.jsonl
+        A compacted object: replaces segments of a finished run, keeping their names,
+        generations and storage ids (written out on every line). Readers see the segments it
+        names, never it (see compaction.py for the layout, the reader rules and why they hold).
     event-runs/<run_id>     date pointer for events of a run that has no ``by-id/`` pointer
     assets/latest/<quoted asset key>
         One small JSON document per asset key: the latest materialization, observation,
@@ -19,7 +23,8 @@ Layout under the configured prefix:
     gens/<generation, 19 digits>
         Claim marker of a segment generation, created once (create-only) by the writer right
         after the segment; body and metadata ``dgs`` = {"seg": <segment key>} name the segment
-        that owns the generation. Never deleted here (see "Generation claims").
+        that owns the generation. Deleted by compaction once no other segment can contest it,
+        and with the segments it names by ``delete_events`` and ``wipe``.
 
 Event ids (scheme "generation", the default): an event's storage_id is
 
@@ -45,10 +50,10 @@ listed too). A segment with no marker yet is pending: cursor reads wait for it, 
 it; other reads leave it out until it is claimed. A segment still without a marker
 ``CLAIM_DEADLINE_SECONDS`` after its generation is read as it is (its writer died between write
 and claim, or it predates markers). A losing segment whose writer died before rewriting it is
-ignored; ``repair_unclaimed`` rewrites it (not called automatically; compaction will). Markers
-are one small object per segment and are not deleted here: compaction, or a lifecycle rule on
-``gens/``, will remove them, but only for segments ``repair_unclaimed`` has already passed over
-(without its marker a leftover losing segment would be read again).
+ignored; ``repair_unclaimed`` rewrites it (compaction does, for the runs it compacts). Markers
+are one small object per segment; compaction deletes those of the segments it replaces when its
+listing of every segment shows no other segment with that generation (a leftover losing
+segment would otherwise be read again without its marker; see compaction.py).
 
 Buffering: each process buffers events and flushes them as one segment per run when
 ``flush_events`` events have accumulated, when the oldest has waited ``flush_seconds`` (a
@@ -92,6 +97,7 @@ a cursor above one of them came from this process's own (possibly provisional) i
 from __future__ import annotations
 
 import atexit
+import gzip
 import json
 import logging
 import os
@@ -103,6 +109,7 @@ import uuid
 import weakref
 from collections import OrderedDict, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote, unquote
 
 from dagster._core.assets import AssetDetails
@@ -160,6 +167,51 @@ CLAIM_WAIT_SECONDS = 2.0
 CLAIM_POLL_SECONDS = 0.1
 #: default minimum age (server clock) of the segments ``repair_unclaimed`` touches
 REPAIR_MIN_AGE_SECONDS = 3600.0
+#: name prefix of a compacted object in a run directory. "~" sorts after every character a
+#: segment name starts with, so in one (ordered) listing a compacted object comes after the
+#: segments it replaces (see "Compaction" in compaction.py)
+COMPACT_MARK = "~c-"
+#: times a read lists again when an object it listed is gone before it could be read (a
+#: compaction replaced it in between)
+RELIST_ATTEMPTS = 5
+
+
+def is_compacted(key: str) -> bool:
+    return key.rsplit("/", 1)[-1].startswith(COMPACT_MARK)
+
+
+class _Vanished(Exception):
+    """A listed segment or compacted object was gone when its body was read."""
+
+
+class _Container:
+    """A parsed compacted object: the segments it replaces (by their original names, with their
+    original generations and id ranges) and their events, with their original storage ids."""
+
+    __slots__ = ("events", "key", "replaces", "sources")
+
+    def __init__(self, key: str, sources: list[ObjectInfo], events: dict[str, list[_Ev]],
+                 replaces: list[str]) -> None:
+        self.key = key
+        self.sources = sources
+        self.events = events
+        self.replaces = replaces
+
+
+def parse_container(key: str, data: bytes) -> tuple[dict, list[tuple[str, list[str]]]]:
+    """(header, [(source name, [raw line, ...]), ...]) of a compacted object's body (gzip).
+    Lines are ``<storage_id> TAB <serialized entry>``; header["sources"] rows are
+    ``[base name, generation, min id, max id, lines]``, events grouped by source in that order."""
+    if data[:2] == b"\x1f\x8b":
+        data = gzip.decompress(data)
+    lines = data.decode().splitlines()
+    header = json.loads(lines[0])
+    directory = key.rsplit("/", 1)[0] + "/"
+    out, i = [], 1
+    for name, _gen, _lo, _hi, n in header["sources"]:
+        out.append((directory + name, lines[i : i + n]))
+        i += n
+    return header, out
 
 #: flushed as soon as they are stored, so they are durable before the run reports success
 IMMEDIATE_TYPES = set(EVENT_TYPE_TO_PIPELINE_RUN_STATUS) | {
@@ -325,6 +377,14 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
         self._known: set[str] = set()  # segment keys listed by any cursor read in this process
         self._own: set[str] = set()  # segments this process wrote: never late to itself
         self._scope_lock = threading.Lock()
+        #: compacted objects read by this process (immutable once written)
+        self._containers: dict[str, _Container] = {}
+        self.containers_read = 0
+        self.relists = 0  # reads that listed again because a listed object had gone
+        #: tests only: before every read of segments, compact every run (age 0, any status);
+        #: see tests/conftest.py COMPACT_EAGER
+        self.compact_eager = False
+        self._in_compaction = threading.local()
 
         self._buf_lock = threading.RLock()
         self._flush_lock = threading.RLock()
@@ -406,15 +466,110 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
         n = m.get("n", SEGMENT_MAX_LINES)
         return generation_id(o.generation, 0), generation_id(o.generation, n - 1)
 
-    def _list_segments(self, prefix: str) -> list[ObjectInfo]:
+    def _raw_segments(self, prefix: str) -> list[ObjectInfo]:
+        """Every segment and compacted object under the prefix, as listed."""
         return [o for o in self.store.list(prefix) if o.key.endswith(".jsonl")]
 
+    def _list_segments(self, prefix: str, need=None) -> list[ObjectInfo]:
+        """The segments under the prefix as readers see them: compacted objects are expanded
+        into the segments they replace (same names, generations and ids), and a listed segment
+        that a compacted object replaces is left out (readers prefer the compacted object).
+        ``need(info)`` (default: always) says whether a compacted object has to be read; one that
+        is not read stands for its segments as one segment with the object's id range and its
+        newest source generation, and must not be loaded (cursor reads pass it only when it lies
+        wholly below the stretch they look at)."""
+        return self._expand(self._raw_segments(prefix), need)
+
+    def _container(self, o: ObjectInfo) -> _Container:
+        hit = self._containers.get(o.key)
+        if hit is not None:
+            return hit
+        got = self.store.read(o.key)
+        if got is None:
+            raise _Vanished(o.key)
+        self.containers_read += 1
+        header, groups = parse_container(o.key, got[0])
+        sources, events = [], {}
+        for (name, lines), (_, gen, lo, hi, n) in zip(groups, header["sources"]):
+            meta = {META_KEY: json.dumps({"n": n, "min": lo, "max": hi}, separators=(",", ":"))}
+            sources.append(ObjectInfo(name, gen, meta))
+            evs = []
+            for line in lines:
+                sid, s = line.split("\t", 1)
+                evs.append(_Ev(int(sid), deserialize_value(s, EventLogEntry)))
+            events[name] = evs
+        directory = o.key.rsplit("/", 1)[0] + "/"
+        c = _Container(o.key, sources, events, [directory + k for k in header.get("replaces", [])])
+        self._containers[o.key] = c
+        return c
+
+    def _expand(self, infos: Sequence[ObjectInfo], need=None) -> list[ObjectInfo]:
+        conts = [o for o in infos if is_compacted(o.key)]
+        if not conts:
+            return list(infos)
+        # Newest name first: a compacted object's name sorts after every object it replaces,
+        # so a replaced one is skipped without reading it.
+        conts.sort(key=lambda o: o.key, reverse=True)
+        covered: set[str] = set()
+        skip: set[str] = set()
+        virtual: dict[str, ObjectInfo] = {}
+        out: list[ObjectInfo] = []
+        for o in conts:
+            if o.key in skip:
+                continue
+            if need is not None and not need(o):
+                m = self._seg_meta(o)
+                out.append(ObjectInfo(o.key, m.get("g1", o.generation), o.metadata))
+                self._claimed[o.key] = True
+                continue
+            c = self._container(o)
+            skip.update(c.replaces)
+            for src in c.sources:
+                covered.add(src.key)
+                if src.key not in virtual:
+                    virtual[src.key] = src
+                    self._claimed[src.key] = True  # compaction took only owners
+                    self._segs.setdefault(src.key, c.events[src.key])
+        out.extend(o for o in infos if not is_compacted(o.key) and o.key not in covered)
+        out.extend(virtual.values())
+        return out
+
+    def _relisting(self, fn):
+        """Run a read; if an object it listed was gone before it could be read (a compaction
+        replaced it in between), list and read again. The compacted object that replaced it was
+        written before it was deleted and sorts after it, so the next listing holds it."""
+        for attempt in range(RELIST_ATTEMPTS):
+            try:
+                return fn()
+            except _Vanished as e:
+                self.relists += 1
+                if attempt == RELIST_ATTEMPTS - 1:
+                    raise RuntimeError(f"{e.args[0]} kept disappearing between list and read")
+        raise AssertionError("unreachable")
+
+    def _maybe_compact_eagerly(self) -> None:
+        if not self.compact_eager or getattr(self._in_compaction, "on", False):
+            return
+        from dagster_gcs_storage.compaction import compact_event_log
+
+        self._in_compaction.on = True
+        try:
+            compact_event_log(self, None, min_age_seconds=0, require_terminal=False,
+                              _allow_young=True)
+        finally:
+            self._in_compaction.on = False
+
     def _load_segments(self, infos: Sequence[ObjectInfo]) -> list[_Ev]:
+        # A compacted object that stood in for its segments unread (``_list_segments`` with
+        # ``need``) is never loaded by the callers; should one be, load all its events.
+        whole = [e for o in infos if is_compacted(o.key)
+                 for evs in self._container(o).events.values() for e in evs]
+        infos = [o for o in infos if not is_compacted(o.key)]
         missing = [o for o in infos if o.key not in self._segs]
         gens = {o.key: o.generation for o in missing}
         for key, val in self.store.read_many([o.key for o in missing]).items():
             if val is None:
-                continue
+                raise _Vanished(key)
             data, gen = val
             evs = []
             for i, line in enumerate(data.decode().splitlines()):
@@ -424,7 +579,7 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
                     sid, s = generation_id(gens.get(key, gen), i), line
                 evs.append(_Ev(sid, deserialize_value(s, EventLogEntry)))
             self._segs[key] = evs
-        return [e for o in infos if o.key in self._segs for e in self._segs[o.key]]
+        return [e for o in infos if o.key in self._segs for e in self._segs[o.key]] + whole
 
     def _pending_evs(self, run_id: str | None = None) -> list[_Ev]:
         if self.read_mode == "flush":
@@ -452,24 +607,37 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
 
     def _run_events(self, run_id: str) -> list[_Ev]:
         local = self._pending_evs(run_id)  # first: in flush mode this writes the buffer
-        t = time.monotonic()
-        infos, _ = self._resolve(self._run_infos(run_id), t, complete=False)
-        out = self._load_segments(infos) + local
+        self._maybe_compact_eagerly()
+
+        def read() -> list[_Ev]:
+            t = time.monotonic()
+            infos, _ = self._resolve(self._run_infos(run_id), t, complete=False)
+            return self._load_segments(infos)
+
+        out = self._relisting(read) + local
         out.sort(key=lambda e: e.storage_id)
         return out
 
     def _all_events(self, after: int | None = None) -> list[_Ev]:
         """Every event; with ``after``, a cursor read: only settled segments, nothing buffered."""
-        if after is None:
-            local = self._pending_evs()
-            t = time.monotonic()
-            infos, _ = self._resolve(self._list_segments(EVENTS_PREFIX), t, complete=True)
-        else:
-            local = []
-            infos = self._settled_infos(lambda: self._list_segments(EVENTS_PREFIX), after,
-                                        complete=True)
-            infos = [o for o in infos if self._seg_bounds(o)[1] > after]
-        out = self._load_segments(infos) + local
+        local = self._pending_evs() if after is None else []
+        self._maybe_compact_eagerly()
+
+        def read() -> list[_Ev]:
+            if after is None:
+                t = time.monotonic()
+                infos, _ = self._resolve(self._list_segments(EVENTS_PREFIX), t, complete=True)
+            else:
+                infos = self._settled_infos(
+                    lambda: self._list_segments(
+                        EVENTS_PREFIX, need=lambda c: self._seg_bounds(c)[1] > after
+                    ),
+                    after, complete=True,
+                )
+                infos = [o for o in infos if self._seg_bounds(o)[1] > after]
+            return self._load_segments(infos)
+
+        out = self._relisting(read) + local
         if after is not None:
             out = [e for e in out if e.storage_id > after]
         out.sort(key=lambda e: e.storage_id)
@@ -561,7 +729,8 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
         counts = defaultdict(int)
         if complete:
             for o in infos:
-                counts[o.generation] += 1
+                if not is_compacted(o.key):  # an unread compacted object: not a generation
+                    counts[o.generation] += 1
         need: list[ObjectInfo] = []
         for o in infos:
             if o.key in self._claimed:
@@ -629,7 +798,8 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
 
     def repair_unclaimed(self, min_age_seconds: float = REPAIR_MIN_AGE_SECONDS) -> dict[str, int]:
         """Make every segment at least ``min_age_seconds`` old (server clock) own its generation,
-        without losing or doubling an event. Not called automatically; compaction will call it.
+        without losing or doubling an event. Not called automatically; compaction repairs the
+        runs it compacts (``_repair``), and this skips directories that hold a compacted object.
 
         - A segment with no marker is claimed now. If that claim is lost, it is treated as below.
         - A segment whose generation another segment owns (its writer lost the claim and died
@@ -646,10 +816,32 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
         if not self._claiming():
             return {"checked": 0, "claimed": 0, "rewritten": 0, "deleted": 0}
         t = time.monotonic()
-        infos = self._list_segments(EVENTS_PREFIX)
+        raw = self._raw_segments(EVENTS_PREFIX)
+        # A segment in a directory with a compacted object, no newer than the newest segment
+        # that object holds, may be one it replaces (still listed while compaction deletes):
+        # its marker may already be gone, and claiming it again would leave a marker behind.
+        # Compaction repairs those directories itself (compaction.py), reading the object.
+        newest_compacted: dict[str, int] = {}
+        for o in raw:
+            if is_compacted(o.key):
+                d = o.key.rsplit("/", 1)[0]
+                g1 = self._seg_meta(o).get("g1", o.generation)
+                newest_compacted[d] = max(newest_compacted.get(d, 0), g1)
+        infos = [
+            o for o in raw
+            if not is_compacted(o.key)
+            and o.generation > newest_compacted.get(o.key.rsplit("/", 1)[0], -1)
+        ]
+        return self._repair(infos, raw, min_age_seconds, t)
+
+    def _repair(self, infos: Sequence[ObjectInfo], listed: Sequence[ObjectInfo],
+                min_age_seconds: float, t: float, removed: set[str] | None = None
+                ) -> dict[str, int]:
+        """``repair_unclaimed`` over the segments ``infos`` (``listed``: the listing they came
+        from, for rewrites already made). Keys of segments deleted go into ``removed``."""
         cut = int((self._server_now(t) - min_age_seconds) * 1e6)
         old = [o for o in infos if o.generation <= cut]
-        replaced = {self._seg_meta(o).get("re") for o in infos} - {None}
+        replaced = {self._seg_meta(o).get("re") for o in listed} - {None}
         out = {"checked": len(old), "claimed": 0, "rewritten": 0, "deleted": 0}
         if not old:
             return out
@@ -671,10 +863,13 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
                 if got is None:
                     continue
                 meta = {k: v for k, v in self._seg_meta(o).items() if k != "re"}
-                self._write_claimed(o.key.rsplit("/", 1)[0] + "/", got[0], meta, o.key)
+                with self._flush_lock:  # _upload's sequence numbers are the flusher's
+                    self._write_claimed(o.key.rsplit("/", 1)[0] + "/", got[0], meta, o.key)
                 out["rewritten"] += 1
             self.store.delete(o.key)
             out["deleted"] += 1
+            if removed is not None:
+                removed.add(o.key)
         return out
 
     def _scope(self, key: tuple, infos: Sequence[ObjectInfo], after: int) -> _Scope:
@@ -716,7 +911,9 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
                 elif o.key in self._own:  # given to the caller already, under provisional ids
                     st.returned[o.key] = o.generation
                 elif o.generation < max(floor, st.floor):
-                    if o.key not in self._known:
+                    # an unread compacted object stands for segments returned long ago (or
+                    # never late): a re-compaction gives it a new name, not new events
+                    if o.key not in self._known and not is_compacted(o.key):
                         beyond.append(o)
                     st.returned[o.key] = o.generation
                 else:
@@ -985,11 +1182,19 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
             {of_type} if isinstance(of_type, DagsterEventType) else (set(of_type) if of_type else None)
         )
         key = ("run", run_id, frozenset(types) if types else None)
-        in_order, late, st = self._cursor_segments(
-            lambda: self._run_infos(run_id), after, key, complete=False
-        )
+        self._maybe_compact_eagerly()
+
+        def read():
+            in_order, late, st = self._cursor_segments(
+                lambda: self._run_infos(run_id), after, key, complete=False
+            )
+            evs = self._load_segments(in_order)
+            late_evs = self._load_segments(late) if late and self.late_mode == "deliver" else []
+            return in_order, late, st, evs, late_evs
+
+        in_order, late, st, loaded, late_loaded = self._relisting(read)
         evs = sorted(
-            (e for e in self._load_segments(in_order)
+            (e for e in loaded
              if e.storage_id > after and (not types or e.event_type in types)),
             key=lambda e: e.storage_id,
         )
@@ -1000,7 +1205,7 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
         late_evs = []
         if late and self.late_mode == "deliver":
             late_evs = sorted(
-                (e for e in self._load_segments(late)
+                (e for e in late_loaded
                  if e.storage_id <= after and (not types or e.event_type in types)),
                 key=lambda e: e.storage_id,
             )
@@ -1040,11 +1245,24 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
         after)`` filters events (``after`` None for late ones). Late events go out only together
         with at least one in-order event, ahead of them: consumers take the new cursor from the
         highest or the last record and some require it to move forward; until then they wait."""
-        in_order, late, st = self._cursor_segments(
-            lambda: self._list_segments(EVENTS_PREFIX), after, key, complete=True
-        )
+        self._maybe_compact_eagerly()
+        # Compacted objects wholly below the stretch the read looks at need not be read.
+        floor = after // LINE_FACTOR - int(self.relist_seconds * 1e6)
+
+        def need(c: ObjectInfo) -> bool:
+            return self._seg_bounds(c)[1] // LINE_FACTOR >= floor
+
+        def read():
+            in_order, late, st = self._cursor_segments(
+                lambda: self._list_segments(EVENTS_PREFIX, need=need), after, key, complete=True
+            )
+            loaded = self._load_segments(in_order)
+            late_loaded = self._load_segments(late) if late and self.late_mode == "deliver" else []
+            return in_order, late, st, loaded, late_loaded
+
+        in_order, late, st, loaded, late_loaded = self._relisting(read)
         evs = sorted(
-            match([e for e in self._load_segments(in_order) if e.storage_id > after], after),
+            match([e for e in loaded if e.storage_id > after], after),
             key=lambda e: e.storage_id,
         )
         if limit:
@@ -1054,7 +1272,7 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
         if late and self.late_mode == "deliver":
             if evs:
                 late_evs = sorted(
-                    match([e for e in self._load_segments(late) if e.storage_id <= after], None),
+                    match([e for e in late_loaded if e.storage_id <= after], None),
                     key=lambda e: e.storage_id,
                 )
                 self.late_events_delivered += len(late_evs)
@@ -1088,8 +1306,12 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
     def get_maximum_record_id(self) -> int | None:
         """The highest settled storage id (waits for the newest segment to settle)."""
         self._settle()
-        infos = self._settled_infos(lambda: self._list_segments(EVENTS_PREFIX), None,
-                                    complete=True)
+        self._maybe_compact_eagerly()
+        # Compacted objects are not read: their metadata carries their highest id, and every
+        # segment they hold settled long before they were written.
+        infos = self._settled_infos(
+            lambda: self._list_segments(EVENTS_PREFIX, need=lambda c: False), None, complete=True
+        )
         return max((self._seg_bounds(o)[1] for o in infos), default=None)
 
     # ---- deletes ------------------------------------------------------------------------
@@ -1102,16 +1324,45 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
         if extra:
             prefixes.append(extra)
         if not run_id:
-            for o in self._list_segments(EVENTS_PREFIX):
-                if f"/{RUNLESS_DIR}/" in o.key:
-                    self.store.delete(o.key)
+            runless = [o for o in self._raw_segments(EVENTS_PREFIX) if f"/{RUNLESS_DIR}/" in o.key]
+            self._delete_with_markers(runless)
+            for k in [k for k in list(self._segs) + list(self._containers)
+                      if f"/{RUNLESS_DIR}/" in k]:
+                self._segs.pop(k, None)
+                self._containers.pop(k, None)
         for p in dict.fromkeys(prefixes):
-            self.store.delete_prefix(p)
+            self._delete_with_markers(self._raw_segments(p))
+            self.store.delete_prefix(p)  # anything else left under the run's directory
             for k in [k for k in self._segs if k.startswith(p)]:
                 del self._segs[k]
+            for k in [k for k in self._containers if k.startswith(p)]:
+                del self._containers[k]
+        if run_id:
+            self.store.delete(EVENT_RUNS_PREFIX + run_id)
+            self._dates.pop(run_id, None)
         with self._scope_lock:
             for k in [k for k in self._scopes if k[0] == "run" and k[1] == run_id]:
                 del self._scopes[k]
+
+    def _delete_with_markers(self, infos: Sequence[ObjectInfo]) -> None:
+        """Delete these segments and compacted objects, then the claim markers that name the
+        segments (one marker listing over their generation range). Markers of segments a
+        compacted object holds were deleted when it was written."""
+        if not infos:
+            return
+        with ThreadPoolExecutor(max_workers=min(self.store.read_workers, len(infos))) as pool:
+            list(pool.map(self.store.delete, [o.key for o in infos]))
+        segs = [o for o in infos if not is_compacted(o.key)]
+        if segs and self._claiming():
+            names = {o.key for o in segs}
+            lo, hi = min(o.generation for o in segs), max(o.generation for o in segs)
+            doomed = [marker_key(g) for g, seg in self._markers(lo, hi).items() if seg in names]
+            if doomed:
+                with ThreadPoolExecutor(max_workers=min(self.store.read_workers,
+                                                        len(doomed))) as pool:
+                    list(pool.map(self.store.delete, doomed))
+        for o in infos:
+            self._claimed.pop(o.key, None)
 
     def wipe(self) -> None:
         with self._buf_lock:
@@ -1120,13 +1371,20 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
             self._latest_pending.clear()
             self._latest_inflight.clear()
             self._latest_last_write.clear()
+        # Markers before segments: a segment written after the segments were deleted claims
+        # after the markers were deleted, so it never loses its marker.
+        self.store.delete_prefix(GENS_PREFIX)
         super().wipe()
         self.store.delete_prefix(LATEST_PREFIX)
         self.store.delete_prefix(EVENT_RUNS_PREFIX)
+        from dagster_gcs_storage.compaction import GATE_KEY
+
+        self.store.delete(GATE_KEY)
         self._segs.clear()
+        self._containers.clear()
         self._dates.clear()
         self._prov_map.clear()
-        self._claimed.clear()  # markers stay: see "Generation claims" in the module docstring
+        self._claimed.clear()
         with self._scope_lock:
             self._scopes.clear()
             self._own.clear()
