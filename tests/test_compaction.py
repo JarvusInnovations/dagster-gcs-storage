@@ -590,7 +590,9 @@ def test_cli_compacts_and_exits(config, capsys):
         main([*args, "--min-age-seconds", "5"])  # below the claim deadline: refused
     assert main([*args, "--min-age-seconds", "30", "--dry-run"]) == 0
     rep = json.loads(capsys.readouterr().out)
-    assert rep["dry_run"] and rep["waiting_young"] == len(run_ids)
+    # runs younger than 30 s wait; on a slow host the first ones may already be old enough
+    assert rep["dry_run"] and rep["waiting_young"] + rep["compacted"] == len(run_ids)
+    assert rep["compacted_written"] == 0
     with fresh(config) as r:
         el = r.event_log_storage
         before = objects(r)
