@@ -161,8 +161,11 @@ class BucketStore(ABC):
         """Delete if present. Unconditional (the emulator ignores delete preconditions)."""
 
     @abstractmethod
-    def list(self, prefix: str, start_offset: str | None = None) -> Iterator[ObjectInfo]:
-        """List objects under prefix in lexicographic key order."""
+    def list(
+        self, prefix: str, start_offset: str | None = None, end_offset: str | None = None
+    ) -> Iterator[ObjectInfo]:
+        """List objects under prefix in lexicographic key order, from ``start_offset``
+        (inclusive) to ``end_offset`` (exclusive) when given."""
 
     @abstractmethod
     def list_dirs(self, prefix: str) -> list[str]:
@@ -289,10 +292,14 @@ class GCSBucketStore(BucketStore):
         except NotFound:
             pass
 
-    def list(self, prefix: str, start_offset: str | None = None) -> Iterator[ObjectInfo]:
+    def list(
+        self, prefix: str, start_offset: str | None = None, end_offset: str | None = None
+    ) -> Iterator[ObjectInfo]:
         kwargs = {"prefix": self._full(prefix)}
         if start_offset is not None:
             kwargs["start_offset"] = self._full(start_offset)
+        if end_offset is not None:
+            kwargs["end_offset"] = self._full(end_offset)
         it = self._client.list_blobs(self._bucket, **kwargs)
         for page in it.pages:
             self.requests.add("list")

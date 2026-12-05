@@ -16,6 +16,10 @@ Layout under the configured prefix:
         date under compare-and-swap whenever a segment holding asset events is flushed.
         Custom metadata ``dgs`` = {"exists": 0|1}, so a listing answers all_asset_keys.
     assets/wipes/<quoted asset key>   wipe tombstones, as in layout v1
+    gens/<generation, 19 digits>
+        Claim marker of a segment generation, created once (create-only) by the writer right
+        after the segment; body and metadata ``dgs`` = {"seg": <segment key>} name the segment
+        that owns the generation. Never deleted here (see "Generation claims").
 
 Event ids (scheme "generation", the default): an event's storage_id is
 
@@ -26,6 +30,25 @@ GCS assigns the generation when the object is committed (today a microsecond tim
 1000 lines (longer flushes are split). The product stays below 2**63 while the generation is below
 9.22e15 (a microsecond clock reaches that in 2262), and below 2**62 (the provisional range, see
 below) until 4.6e15 (year 2116).
+
+Generation claims: two segments whose writes commit in the same microsecond get the same
+generation (measured on real GCS, about 1 in 1,900 segments at 500 writes/s), which would give
+two events one storage id. So every generation is claimed: after a segment write returns
+generation g, the writer creates ``gens/<g>`` create-only, naming the segment. If that fails, the
+other segment owns g; the writer writes the same lines again under a new name (a new
+generation; metadata ``re`` names the segment it replaces), claims that, and only then deletes
+the losing segment. ``flush()`` returns only once its events sit in a claimed segment. Readers
+use a segment only when it owns its generation: its marker names it (read by listing the marker
+range, once per segment per process), or, in a listing of every segment, its generation is
+unique and at least the settle window old (any rival committed at the same instant would be
+listed too). A segment with no marker yet is pending: cursor reads wait for it, then stop below
+it; other reads leave it out until it is claimed. A segment still without a marker
+``CLAIM_DEADLINE_SECONDS`` after its generation is read as it is (its writer died between write
+and claim, or it predates markers). A losing segment whose writer died before rewriting it is
+ignored; ``repair_unclaimed`` rewrites it (not called automatically; compaction will). Markers
+are one small object per segment and are not deleted here: compaction, or a lifecycle rule on
+``gens/``, will remove them, but only for segments ``repair_unclaimed`` has already passed over
+(without its marker a leftover losing segment would be read again).
 
 Buffering: each process buffers events and flushes them as one segment per run when
 ``flush_events`` events have accumulated, when the oldest has waited ``flush_seconds`` (a
@@ -113,6 +136,19 @@ LATEST_PREFIX = "assets/latest/"
 CAS_ATTEMPTS = 30
 #: default settle window (seconds), from experiments/generation_order.py on real GCS (RESULTS.md)
 DEFAULT_SETTLE_SECONDS = 0.5
+GENS_PREFIX = "gens/"
+#: digits of a generation in a marker name (zero-padded, so markers list in generation order)
+GEN_WIDTH = 19
+#: segments one flush writes for one chunk before giving up: one more per lost claim
+CLAIM_ATTEMPTS = 20
+#: a segment still without a marker this long (server clock) after its generation is read as
+#: unclaimed: its writer died between the write and the claim, or it predates markers
+CLAIM_DEADLINE_SECONDS = 30.0
+#: a cursor read waits this long at most for an undecided claim, polling every CLAIM_POLL_SECONDS
+CLAIM_WAIT_SECONDS = 2.0
+CLAIM_POLL_SECONDS = 0.1
+#: default minimum age (server clock) of the segments ``repair_unclaimed`` touches
+REPAIR_MIN_AGE_SECONDS = 3600.0
 
 #: flushed as soon as they are stored, so they are durable before the run reports success
 IMMEDIATE_TYPES = set(EVENT_TYPE_TO_PIPELINE_RUN_STATUS) | {
@@ -142,6 +178,11 @@ def generation_id(generation: int, line: int) -> int:
 def split_id(storage_id: int) -> tuple[int, int]:
     """(generation, line) of a generation-scheme storage id."""
     return divmod(storage_id, LINE_FACTOR)
+
+
+def marker_key(generation: int) -> str:
+    """The claim marker of a generation: whichever segment creates it owns the generation."""
+    return f"{GENS_PREFIX}{generation:0{GEN_WIDTH}d}"
 
 
 def latest_key(asset_key: AssetKey) -> str:
@@ -254,6 +295,16 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
         self.settle_wait_seconds = 0.0
         self.late_segments_detected = 0
         self.late_events_delivered = 0
+        #: claim each segment's generation with a marker (see "Generation claims"); experiments
+        #: switch it off to measure what it costs. Off, readers do not check markers either.
+        self.claim_generations = True
+        self.claims_lost = 0  # writes in this process that lost their claim and were rewritten
+        self.claim_marker_lists = 0  # marker listings made by reads
+        self.claim_waits = 0  # cursor reads that waited for an undecided claim
+        self.segments_ignored = 0  # listed segments skipped because another segment owns the generation
+        self.unclaimed_read = 0  # segments read without a marker (past CLAIM_DEADLINE_SECONDS)
+        #: segment key -> owns its generation (True) or lost it (False); both are final
+        self._claimed: dict[str, bool] = {}
         self._scopes: dict[str, _Scope] = {}
         self._own: set[str] = set()  # segments this process wrote: never late to itself
         self._scope_lock = threading.Lock()
@@ -384,7 +435,8 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
 
     def _run_events(self, run_id: str) -> list[_Ev]:
         local = self._pending_evs(run_id)  # first: in flush mode this writes the buffer
-        infos = self._run_infos(run_id)
+        t = time.monotonic()
+        infos, _ = self._resolve(self._run_infos(run_id), t, complete=False)
         self._observe(run_id, infos)
         out = self._load_segments(infos) + local
         out.sort(key=lambda e: e.storage_id)
@@ -394,13 +446,14 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
         """Every event; with ``after``, a cursor read: only settled segments, nothing buffered."""
         if after is None:
             local = self._pending_evs()
-            infos = self._list_segments(EVENTS_PREFIX)
+            t = time.monotonic()
+            infos, _ = self._resolve(self._list_segments(EVENTS_PREFIX), t, complete=True)
             self._observe(GLOBAL_SCOPE, infos)
         else:
             local = []
             self._pass(GLOBAL_SCOPE, after)
             infos = self._settled_infos(lambda: self._list_segments(EVENTS_PREFIX), after,
-                                        GLOBAL_SCOPE)
+                                        GLOBAL_SCOPE, complete=True)
             infos = [o for o in infos if self._seg_bounds(o)[1] > after]
         out = self._load_segments(infos) + local
         if after is not None:
@@ -413,37 +466,205 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
     def _settling(self) -> bool:
         return self.settle_seconds > 0 and self.allocator is None
 
-    def _cutoff(self, at: float) -> int:
-        """The highest generation that has settled at monotonic time ``at``: the server's clock
-        (lower bound) minus the settle window, in generation units (microseconds)."""
+    def _server_now(self, at: float) -> float:
+        """A lower bound on the server's clock (epoch seconds) at monotonic time ``at``."""
         now = self.store.clock.now(at)
         if now is None:  # a store that reports no server time: fall back to the host clock
             now = time.time() - (time.monotonic() - at)
-        return int((now - self.settle_seconds) * 1e6)
+        return now
 
-    def _settled_infos(self, list_fn, after: int | None, scope: str) -> list[ObjectInfo]:
-        """List segments for a cursor read and keep the settled ones. When the newest segment
-        the read would return has not settled, wait until it has and list again (once)."""
-        t = time.monotonic()
-        infos = list_fn()
-        if self._settling():
-            cutoff = self._cutoff(t)
-            newest = max(
-                (o.generation for o in infos if after is None or self._seg_bounds(o)[1] > after),
-                default=None,
-            )
-            if newest is not None and newest > cutoff:
-                wait = min((newest - cutoff) / 1e6, self.settle_seconds + 1.0)
-                self.settle_waits += 1
-                self.settle_wait_seconds += wait
-                time.sleep(wait)
-                t = time.monotonic()
-                infos = list_fn()
+    def _cutoff(self, at: float) -> int:
+        """The highest generation that has settled at monotonic time ``at``: the server's clock
+        (lower bound) minus the settle window, in generation units (microseconds)."""
+        return int((self._server_now(at) - self.settle_seconds) * 1e6)
+
+    def _settled_infos(
+        self, list_fn, after: int | None, scope: str, complete: bool
+    ) -> list[ObjectInfo]:
+        """List segments for a cursor read and keep the ones it may return: settled, and owning
+        their generation. When the newest segment the read would return has not settled, wait
+        until it has and list again (once). When a settled segment's claim is still undecided,
+        wait for it (up to ``CLAIM_WAIT_SECONDS``, listing again each time); if it stays
+        undecided, keep only what lies below it, so that no cursor passes it."""
+
+        def above(o: ObjectInfo) -> bool:
+            return after is None or self._seg_bounds(o)[1] > after
+
+        waited = False
+        deadline = time.monotonic() + CLAIM_WAIT_SECONDS
+        while True:
+            t = time.monotonic()
+            infos = list_fn()
+            if self._settling():
                 cutoff = self._cutoff(t)
-            self._observe(scope, infos)
-            return [o for o in infos if o.generation <= cutoff]
-        self._observe(scope, infos)
-        return infos
+                newest = max((o.generation for o in infos if above(o)), default=None)
+                if not waited and newest is not None and newest > cutoff:
+                    waited = True
+                    wait = min((newest - cutoff) / 1e6, self.settle_seconds + 1.0)
+                    self.settle_waits += 1
+                    self.settle_wait_seconds += wait
+                    time.sleep(wait)
+                    deadline = time.monotonic() + CLAIM_WAIT_SECONDS
+                    continue
+                infos = [o for o in infos if o.generation <= cutoff]
+            visible, pending = self._resolve(infos, t, complete)
+            pending = [o for o in pending if above(o)]
+            if pending and time.monotonic() < deadline:
+                self.claim_waits += 1
+                time.sleep(CLAIM_POLL_SECONDS)
+                continue
+            if pending:
+                floor = min(o.generation for o in pending)
+                visible = [o for o in visible if o.generation < floor]
+            self._observe(scope, visible)
+            return visible
+
+    # ---- generation claims --------------------------------------------------------------
+
+    def _claiming(self) -> bool:
+        return self.claim_generations and self.allocator is None
+
+    def _resolve(
+        self, infos: Sequence[ObjectInfo], at: float, complete: bool
+    ) -> tuple[list[ObjectInfo], list[ObjectInfo]]:
+        """Split listed segments into (visible, pending) by who owns their generation.
+
+        Visible: the segment owns its generation (its marker names it), or it is old enough to
+        be read without a marker (see below). Ignored: another segment's marker holds the
+        generation (a writer that lost the claim and is rewriting or died). Pending: no marker
+        yet and too young to tell; a writer is between its segment write and its claim.
+
+        A marker is read (by listing the marker range) only for a segment whose owner this
+        process does not know yet, except when ``complete`` (the listing covers every segment
+        under the prefix): then a segment whose generation is unique in the listing and at least
+        the settle window old (server clock at the listing's start, ``at``) is taken as the
+        owner without a read. Any other segment with that generation committed at the same
+        instant and was therefore listable, by the window's own assumption, before the listing
+        started; there is none, so nothing can take the generation from it.
+        """
+        if not self._claiming() or not infos:
+            return list(infos), []
+        now = self._server_now(at)
+        rival_cut = int((now - (self.settle_seconds or DEFAULT_SETTLE_SECONDS)) * 1e6)
+        unclaimed_cut = int((now - CLAIM_DEADLINE_SECONDS) * 1e6)
+        counts = defaultdict(int)
+        if complete:
+            for o in infos:
+                counts[o.generation] += 1
+        need: list[ObjectInfo] = []
+        for o in infos:
+            if o.key in self._claimed:
+                continue
+            if complete and counts[o.generation] == 1 and o.generation <= rival_cut:
+                self._claimed[o.key] = True
+            else:
+                need.append(o)
+        unclaimed: set[str] = set()
+        pending: list[ObjectInfo] = []
+        if need:
+            owners = self._markers(min(o.generation for o in need), max(o.generation for o in need))
+            for o in need:
+                owner = owners.get(o.generation)
+                if owner is not None:
+                    self._claimed[o.key] = owner == o.key
+                elif o.generation <= unclaimed_cut:
+                    unclaimed.add(o.key)  # not cached: a repair may claim or rewrite it later
+                else:
+                    pending.append(o)
+        visible = []
+        for o in infos:
+            if self._claimed.get(o.key) or o.key in unclaimed:
+                visible.append(o)
+            elif self._claimed.get(o.key) is False:
+                self.segments_ignored += 1
+        self.unclaimed_read += len(unclaimed)
+        return visible, pending
+
+    def _markers(self, lo: int, hi: int) -> dict[int, str]:
+        """generation -> owning segment key, for the markers of generations lo..hi (one listing;
+        the marker's metadata names its segment)."""
+        self.claim_marker_lists += 1
+        out = {}
+        for o in self.store.list(GENS_PREFIX, start_offset=marker_key(lo),
+                                 end_offset=marker_key(hi + 1)):
+            seg = self._seg_meta(o).get("seg")
+            if seg:
+                out[int(o.key[len(GENS_PREFIX):])] = seg
+        return out
+
+    def _claim(self, generation: int, key: str) -> bool:
+        """Create the generation's marker naming ``key``. True: the segment owns the generation;
+        False: another segment does."""
+        mk = marker_key(generation)
+        unsure = False
+        for _ in range(5):
+            try:
+                self.store.write(
+                    mk, key.encode(), if_generation_match=0,
+                    metadata={META_KEY: json.dumps({"seg": key}, separators=(",", ":"))},
+                )
+                return True
+            except PreconditionFailed:
+                if not unsure:
+                    return False
+            except Exception as e:  # outcome unknown (5xx, timeout): the marker decides
+                log.warning("dagster-gcs-storage: claim of generation %d failed (%s); "
+                            "reading the marker", generation, e)
+                unsure = True
+            got = self.store.read(mk)
+            if got is not None:
+                return got[0].decode() == key
+        raise RuntimeError(f"could not claim generation {generation} for {key}")
+
+    def repair_unclaimed(self, min_age_seconds: float = REPAIR_MIN_AGE_SECONDS) -> dict[str, int]:
+        """Make every segment at least ``min_age_seconds`` old (server clock) own its generation,
+        without losing or doubling an event. Not called automatically; compaction will call it.
+
+        - A segment with no marker is claimed now. If that claim is lost, it is treated as below.
+        - A segment whose generation another segment owns (its writer lost the claim and died
+          before rewriting, or before deleting it after the rewrite): if a listed segment
+          replaces it (metadata ``re`` names it), the rewrite happened and it is deleted;
+          otherwise its lines are written again under a new name in the same run directory,
+          claimed, and then it is deleted.
+
+        ``min_age_seconds`` must be longer than any writer takes from a lost claim to deleting
+        its losing segment (a rewrite and a claim, normally well under a second); a writer that
+        stalls longer than that while a repair runs could have its events written twice.
+        Returns counts: segments checked, claimed, rewritten, deleted.
+        """
+        if not self._claiming():
+            return {"checked": 0, "claimed": 0, "rewritten": 0, "deleted": 0}
+        t = time.monotonic()
+        infos = self._list_segments(EVENTS_PREFIX)
+        cut = int((self._server_now(t) - min_age_seconds) * 1e6)
+        old = [o for o in infos if o.generation <= cut]
+        replaced = {self._seg_meta(o).get("re") for o in infos} - {None}
+        out = {"checked": len(old), "claimed": 0, "rewritten": 0, "deleted": 0}
+        if not old:
+            return out
+        owners = self._markers(min(o.generation for o in old), max(o.generation for o in old))
+        for o in sorted(old, key=lambda o: (o.generation, o.key)):
+            owner = owners.get(o.generation)
+            if owner is None:
+                if self._claim(o.generation, o.key):
+                    owners[o.generation] = o.key
+                    self._claimed[o.key] = True
+                    out["claimed"] += 1
+                    continue
+                owner = "?"
+            if owner == o.key:
+                continue
+            self._claimed[o.key] = False
+            if o.key not in replaced:
+                got = self.store.read(o.key)
+                if got is None:
+                    continue
+                meta = {k: v for k, v in self._seg_meta(o).items() if k != "re"}
+                self._write_claimed(o.key.rsplit("/", 1)[0] + "/", got[0], meta, o.key)
+                out["rewritten"] += 1
+            self.store.delete(o.key)
+            out["deleted"] += 1
+        return out
 
     def _pass(self, scope: str, storage_id: int | None) -> None:
         """Note a storage id handed out by, or taken as a cursor by, a read in this scope."""
@@ -580,19 +801,11 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
             meta["min"] = min(sid for _, sid in chunk)
             meta["max"] = max(sid for _, sid in chunk)
         body = ("\n".join(lines) + "\n").encode()
-        for _ in range(5):
-            self._seq += 1
-            key = f"{EVENTS_PREFIX}{date}/{run_id or RUNLESS_DIR}/{self._writer_id()}-{self._seq:08d}.jsonl"
-            try:
-                gen = self.store.write(
-                    key, body, if_generation_match=0,
-                    metadata={META_KEY: json.dumps(meta, separators=(",", ":"))},
-                )
-                break
-            except PreconditionFailed:
-                self._writer = ""  # name taken (pid reuse): new writer id
+        directory = f"{EVENTS_PREFIX}{date}/{run_id or RUNLESS_DIR}/"
+        if explicit or not self.claim_generations:
+            key, gen = self._upload(directory, body, meta)
         else:
-            raise RuntimeError("could not find a free segment name")
+            key, gen = self._write_claimed(directory, body, meta)
         self.segments_written += 1
         with self._scope_lock:
             self._own.add(key)
@@ -604,6 +817,64 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
             evs.append(_Ev(real, e))
         self._segs[key] = evs
         return evs
+
+    def _upload(self, directory: str, body: bytes, meta: dict) -> tuple[str, int]:
+        """Create a new segment under ``directory``; returns (key, generation)."""
+        for _ in range(5):
+            self._seq += 1
+            key = f"{directory}{self._writer_id()}-{self._seq:08d}.jsonl"
+            try:
+                gen = self.store.write(
+                    key, body, if_generation_match=0,
+                    metadata={META_KEY: json.dumps(meta, separators=(",", ":"))},
+                )
+                return key, gen
+            except PreconditionFailed:
+                self._writer = ""  # name taken (pid reuse): new writer id
+        raise RuntimeError("could not find a free segment name")
+
+    def _write_claimed(
+        self, directory: str, body: bytes, meta: dict, replaces: str | None = None
+    ) -> tuple[str, int]:
+        """Write a segment and claim its generation. A lost claim (another segment committed
+        with the same generation and claimed it first) writes the same body again under a new
+        name, whose metadata ``re`` names the segment it replaces, until a claim succeeds; only
+        then are the losing segments deleted. Returns the owning segment's (key, generation).
+        On an error, the segments written by this call are deleted (best effort) before it is
+        raised: the caller keeps the events and writes them again."""
+        losers: list[str] = []
+        key = None
+        try:
+            for _ in range(CLAIM_ATTEMPTS):
+                m = dict(meta)
+                prev = losers[-1] if losers else replaces
+                if prev:
+                    m["re"] = prev
+                key, gen = self._upload(directory, body, m)
+                if self._claim(gen, key):
+                    self._claimed[key] = True
+                    break
+                self._claimed[key] = False
+                self.claims_lost += 1
+                losers.append(key)
+                key = None
+                log.info("dagster-gcs-storage: segment %s lost the claim on generation %d; "
+                         "writing it again", losers[-1], gen)
+            else:
+                raise RuntimeError(f"lost {CLAIM_ATTEMPTS} generation claims in a row")
+        except BaseException:
+            for k in losers + ([key] if key else []):
+                try:
+                    self.store.delete(k)
+                except Exception:
+                    log.exception("dagster-gcs-storage: could not delete segment %s", k)
+            raise
+        for k in losers:  # readers already ignore them; a leftover is for repair_unclaimed
+            try:
+                self.store.delete(k)
+            except Exception:
+                log.exception("dagster-gcs-storage: could not delete losing segment %s", k)
+        return key, gen
 
     # ---- background flusher -------------------------------------------------------------
 
@@ -681,7 +952,7 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
             {of_type} if isinstance(of_type, DagsterEventType) else (set(of_type) if of_type else None)
         )
         self._pass(run_id, after)
-        infos = self._settled_infos(lambda: self._run_infos(run_id), after, run_id)
+        infos = self._settled_infos(lambda: self._run_infos(run_id), after, run_id, complete=False)
         self._pass(run_id, after)  # again: the first listing of the run creates its scope
         infos = [o for o in infos if self._seg_bounds(o)[1] > after]
         evs = sorted(
@@ -738,7 +1009,8 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
     def get_maximum_record_id(self) -> int | None:
         """The highest settled storage id (waits for the newest segment to settle)."""
         self._settle()
-        infos = self._settled_infos(lambda: self._list_segments(EVENTS_PREFIX), None, GLOBAL_SCOPE)
+        infos = self._settled_infos(lambda: self._list_segments(EVENTS_PREFIX), None, GLOBAL_SCOPE,
+                                    complete=True)
         top = max((self._seg_bounds(o)[1] for o in infos), default=None)
         self._pass(GLOBAL_SCOPE, top)
         return top
@@ -776,6 +1048,7 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
         self._segs.clear()
         self._dates.clear()
         self._prov_map.clear()
+        self._claimed.clear()  # markers stay: see "Generation claims" in the module docstring
         with self._scope_lock:
             self._scopes.clear()
             self._own.clear()
