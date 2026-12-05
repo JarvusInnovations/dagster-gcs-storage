@@ -574,3 +574,47 @@ def test_collision_marker_kept_while_a_rival_exists():
     r = log_for(store)
     assert [e.entry.user_message for e in r._all_events()] == ["winner"]
     assert r.get_records_for_run(run_a).records == []
+
+
+# ---- who runs it ------------------------------------------------------------------------
+
+
+def test_cli_compacts_and_exits(config, capsys):
+    from dagster_gcs_storage.__main__ import main
+
+    with fresh(config) as w:
+        run_ids = populate(w)
+    time.sleep(0.6)
+    args = ["compact", "--bucket", config["bucket"], "--prefix", config["prefix"]]
+    with pytest.raises(SystemExit):
+        main([*args, "--min-age-seconds", "5"])  # below the claim deadline: refused
+    assert main([*args, "--min-age-seconds", "30", "--dry-run"]) == 0
+    rep = json.loads(capsys.readouterr().out)
+    assert rep["dry_run"] and rep["waiting_young"] == len(run_ids)
+    with fresh(config) as r:
+        el = r.event_log_storage
+        before = objects(r)
+        rep = compact_event_log(el, r.run_storage, min_age_seconds=0, dry_run=True,
+                                _allow_young=True)
+        assert rep.compacted == len(run_ids) and rep.compacted_written == 0
+        assert objects(r) == before  # a dry run changes nothing
+
+
+def test_opportunistic_pass_runs_once_per_interval():
+    from dagster_gcs_storage.compaction import GATE_KEY, Opportunist
+
+    store = MemStore()
+    w = log_for(store)
+    run = str(uuid.uuid4())
+    w.store_event(entry(run, "e1"))
+    a = Opportunist(log_for(store), None, interval_seconds=3600, min_age_seconds=30)
+    b = Opportunist(log_for(store), None, interval_seconds=3600, min_age_seconds=30)
+    a.poke()
+    deadline = time.time() + 5
+    while a.passes == 0 and time.time() < deadline:
+        time.sleep(0.01)
+    assert a.passes == 1 and GATE_KEY in store.objects
+    a.poke()  # within its interval: nothing
+    b.poke()  # another process: the gate object is younger than the interval
+    time.sleep(0.3)
+    assert (a.passes, b.passes) == (1, 0)
