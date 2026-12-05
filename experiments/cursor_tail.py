@@ -24,6 +24,7 @@ Reported per scenario (summed over tails and batches):
   returned late          ids at or below the cursor, delivered by the late-segment detector
   never returned         in the full listing, never returned to that tail
   late segments detected warnings logged by the tails' detectors
+  generation collisions  two segments of a batch (different names) with the same generation
   tail latency           time a tail received an event minus the time its segment's write
                          returned (same host clock), for events returned in order
 """
@@ -76,12 +77,12 @@ def writer(args):
     class TimedStore(GCSBucketStore):
         def __init__(self, *a, **kw) -> None:
             super().__init__(*a, **kw)
-            self.returned: dict[int, float] = {}  # generation -> write return time
+            self.returned: dict[str, tuple[int, float]] = {}  # key -> (generation, returned at)
 
         def write(self, key, data, if_generation_match=None, metadata=None):
             gen = super().write(key, data, if_generation_match, metadata)
             if key.endswith(".jsonl"):
-                self.returned[gen] = time.time()
+                self.returned[key] = (gen, time.time())
             return gen
 
     prefix, run_id, w, start_at = args
@@ -187,13 +188,15 @@ def run_batch(wpool, tpool, manager, base, scenario, b) -> dict:
         tres = tpool.map_async(tailer, [(prefix, run_ids[0], start_at, done, scenario)] * TAILERS)
         jobs = [(prefix, run_ids[0 if scenario == "same_run" else w], w, start_at)
                 for w in range(WRITERS)]
-        returned_at: dict[int, float] = {}
+        writes: dict[str, tuple[int, float]] = {}
         for r in wpool.map(writer, jobs):
-            returned_at.update(r)
+            writes.update(r)
+        returned_at = {g: t for g, t in writes.values()}
         done.set()
         tails = tres.get()
         ids = all_ids(prefix)
-        return {"ids": ids, "returned_at": returned_at, "tails": tails, "segments": len(returned_at)}
+        return {"ids": ids, "returned_at": returned_at, "tails": tails, "segments": len(writes),
+                "collisions": len(writes) - len(returned_at)}
     finally:
         delete_prefix(_bucket(), prefix)
 
@@ -219,6 +222,7 @@ def main() -> None:
                     t = time.time()
                     bt = run_batch(wpool, tpool, manager, base, scenario, b)
                     agg["segments"] += bt["segments"]
+                    agg["collisions"] += bt["collisions"]
                     agg["events"] += len(bt["ids"])
                     for got, st in bt["tails"]:
                         in_order = {sid for sid, _, late in got if not late}
@@ -249,14 +253,15 @@ def main() -> None:
     print()
     print("| settle s | scenario | segments | events x tails | returned in order | returned late "
           "(detector) | never returned | late segments detected | tail latency ms p50 / p99 / max "
-          "| settle waits | duplicates |")
-    print("| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: |")
+          "| settle waits | duplicates | generation collisions |")
+    print("| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: |")
     for r in rows:
         print(
             f"| {SETTLE} | {r['scenario']} | {int(r['segments'])} | {int(r['expected'])} | "
             f"{int(r['in_order'])} | {int(r['late_returned'])} | {int(r['never'])} | "
             f"{int(r['late_detected'])} | {r['lat_p50']:.0f} / {r['lat_p99']:.0f} / "
-            f"{r['lat_max']:.0f} | {int(r['settle_waits'])} | {int(r['duplicates'])} |"
+            f"{r['lat_max']:.0f} | {int(r['settle_waits'])} | {int(r['duplicates'])} | "
+            f"{int(r['collisions'])} |"
         )
 
 
