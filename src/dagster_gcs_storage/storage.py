@@ -7,6 +7,13 @@
         config:
           bucket: my-bucket
           prefix: dagster/prod
+          layout: v2               # v2 (default) | v1
+          event_id_scheme: generation  # v2: generation (default) | time | block
+                                       # v1: time (default) | block | runseq
+          flush_events: 50         # v2: flush the event buffer at this many events ...
+          flush_seconds: 2.0       # ... or when the oldest buffered event is this old
+          read_mode: buffer        # v2: buffer (reads include unflushed events, provisional
+                                   # ids) | flush (flush before reading in the writer)
 """
 
 from __future__ import annotations
@@ -19,7 +26,9 @@ from dagster._serdes import ConfigurableClass, ConfigurableClassData
 
 from dagster_gcs_storage.bucket import BucketStore, GCSBucketStore
 from dagster_gcs_storage.event_log import GCSEventLogStorage
+from dagster_gcs_storage.event_log_v2 import GCSEventLogStorageV2
 from dagster_gcs_storage.runs import GCSRunStorage
+from dagster_gcs_storage.runs_v2 import GCSRunStorageV2, RunLocator
 
 if TYPE_CHECKING:
     from dagster._core.instance import DagsterInstance
@@ -33,14 +42,37 @@ class GCSDagsterStorage(DagsterStorage, ConfigurableClass):
         bucket: str,
         prefix: str = "",
         project: str | None = None,
-        event_id_scheme: str = "time",
+        event_id_scheme: str | None = None,
+        layout: str = "v2",
+        flush_events: int = 50,
+        flush_seconds: float = 2.0,
+        read_mode: str = "buffer",
         inst_data: ConfigurableClassData | None = None,
         store: BucketStore | None = None,
     ) -> None:
         self._inst_data = inst_data
         self.store = store or GCSBucketStore(bucket=bucket, prefix=prefix, project=project)
-        self._run_storage = GCSRunStorage(self.store)
-        self._event_log_storage = GCSEventLogStorage(self.store, id_scheme=event_id_scheme)
+        self.layout = layout
+        self._run_storage: GCSRunStorage
+        self._event_log_storage: GCSEventLogStorage
+        if layout == "v2":
+            locator = RunLocator(self.store)
+            self._run_storage = GCSRunStorageV2(self.store, locator)
+            self._event_log_storage = GCSEventLogStorageV2(
+                self.store,
+                id_scheme=event_id_scheme or "generation",
+                flush_events=flush_events,
+                flush_seconds=flush_seconds,
+                locator=locator,
+                read_mode=read_mode,
+            )
+        elif layout == "v1":
+            self._run_storage = GCSRunStorage(self.store)
+            self._event_log_storage = GCSEventLogStorage(
+                self.store, id_scheme=event_id_scheme or "time"
+            )
+        else:
+            raise ValueError(f"unknown layout {layout!r}")
         super().__init__()
 
     @property
@@ -53,7 +85,11 @@ class GCSDagsterStorage(DagsterStorage, ConfigurableClass):
             "bucket": StringSource,
             "prefix": Field(StringSource, is_required=False, default_value=""),
             "project": Field(StringSource, is_required=False),
-            "event_id_scheme": Field(str, is_required=False, default_value="time"),
+            "event_id_scheme": Field(str, is_required=False),
+            "layout": Field(str, is_required=False, default_value="v2"),
+            "flush_events": Field(int, is_required=False, default_value=50),
+            "flush_seconds": Field(float, is_required=False, default_value=2.0),
+            "read_mode": Field(str, is_required=False, default_value="buffer"),
         }
 
     @classmethod
@@ -82,5 +118,5 @@ class GCSDagsterStorage(DagsterStorage, ConfigurableClass):
         return None
 
     def dispose(self) -> None:
+        self._event_log_storage.dispose()  # flushes buffered events first
         self._run_storage.dispose()
-        self._event_log_storage.dispose()

@@ -19,6 +19,11 @@ A test that errors in setup counts as failed.
 | 2026-12-04 | after exp 3, EVENT_ID_SCHEME=runseq | 40 / 8 / 5 | 102 / 24 / 24 |
 | 2026-12-04 | real GCS bucket, time ids (default) | 40 / 8 / 5 | 102 / 24 / 24 |
 | 2026-12-04 | real GCS bucket, EVENT_ID_SCHEME=block | not run | 105 / 21 / 24 |
+| 2026-12-04 | layout v2 (default: generation ids, read_mode buffer) | 40 / 8 / 5 | 101 / 25 / 24 |
+| 2026-12-04 | layout v2, READ_MODE=flush | not run | 102 / 24 / 24 |
+| 2026-12-04 | layout v1 re-run on the v2 branch | 40 / 8 / 5 | 102 / 24 / 24 |
+| 2026-12-04 | real GCS bucket, layout v2 (default) | 40 / 8 / 5 | 101 / 25 / 24 |
+| 2026-12-04 | real GCS bucket, layout v2, READ_MODE=flush | 40 / 8 / 5 | 102 / 24 / 24 |
 <!-- scores:end -->
 
 ## Emulator check (`experiments/precondition_probe.py`, formerly `emulator_probe.py`)
@@ -476,3 +481,393 @@ unrelated processes on the shared host). The only local writes are the temporary
 - **Cold reads of 1,000 runs did not get slower** (5 to 6 s on both): they are bound by client
   CPU per GET, and more threads or a bigger connection pool did not help.
 - **Listings page at 1,000 objects**, so a warm listing of 1,000+ runs costs 2 requests.
+
+## Layout v2
+
+Layout v2 is the default from this section on (`layout: v2`; `layout: v1` keeps everything
+above). The emulator is fake-gcs-server as above; "real GCS" is a real GCS bucket in us-east4,
+client in the US northeast, on a shared host (load average 5 to 24 on 8 cores during these runs,
+so wall-clock numbers are noisy on both targets). Every script writes under its own key prefix and
+deletes it when it ends.
+
+### What changed and why
+
+- **Events are buffered and written as JSONL segments.** Each process keeps a buffer and writes
+  one new immutable object per run per flush: at 50 events, when the oldest buffered event is 2 s
+  old (a background thread checks), and at once for run status changes, step terminal events
+  (success, failure, skipped, up for retry), asset materializations, observations and failed
+  materializations, events with no run, `dispose()`, interpreter exit and SIGTERM. An immediate
+  event takes everything buffered before it along, so order within a process is kept. Why: one
+  object per event meant one request per event (13 events/s for one writer on real GCS) and
+  hundreds of GETs to read a run back.
+- **Event ids come from the segment's generation.** `storage_id = generation * 1000 + line`
+  (details below). Why: an id assigned by the server at commit cannot be reordered by client
+  clocks or by a slow writer holding an id it took earlier, which is what made the `time` and
+  `block` schemes skip events (experiment 3).
+- **Runs live under date paths with their indexed columns in object metadata**, and a create-only
+  `by-id/<run_id>` pointer per run. The pointer's generation is the run's `storage_id`, so
+  `meta/run_counter` is gone. Why: the counter capped `add_run` at about one per second on real
+  GCS, and every cold run query read every run body because order and filters lived inside the
+  bodies. Listings now return status, job, tags, timestamps and storage id; only the returned
+  runs' bodies are read.
+- **A latest document per asset key** (`assets/latest/<key>`) holds the latest materialization,
+  observation, planned and failed materialization, overall and per partition. Why: every asset
+  lookup used to scan the whole event history.
+- **Two UI-facing stubs now return empty results** (`get_backfills`, `get_backfills_count`,
+  `get_concurrency_keys`): the webserver's runs feed and deployment page failed outright on them
+  (experiment G).
+
+### Event id encoding and its limits
+
+`storage_id = generation(segment) * 1000 + line`, with `line` the event's 0-based position in the
+segment. Ids sort by segment generation, then by line.
+
+- A segment holds at most 1,000 events; a longer flush is split into several segments.
+- The id fits a signed 64-bit integer while the generation is below 9.22e15. GCS generations are
+  today microsecond timestamps (about 1.8e15; the emulator does the same), which reach 9.22e15 in
+  the year 2262.
+- Events buffered and not yet written have no generation. Inside the writing process, reads include
+  them with provisional ids from `2**62` up, above every real id until generations pass 4.6e15
+  (year 2116). Any read that takes a storage-id cursor first writes the buffer and maps a
+  provisional cursor to the real id. Provisional ids are not stable: the same event reads back
+  with its real id after the flush. `read_mode: flush` writes the buffer before any read in the
+  writing process instead, so ids are always final.
+- `event_id_scheme: time` and `block` still work in v2 (the id is written on each line); `runseq`
+  does not (run ordinals are now generations, too large to shift).
+- `store_event` returns `None` in Dagster's interface (`_core/storage/event_log/base.py:435`), and
+  no caller reads an id back from it, so nothing needs the id at store time.
+
+### A. Generation ordering (`experiments/generation_order.py`)
+
+6 spawned writer processes store events through `GCSEventLogStorageV2` at the same time; each
+flush is one segment (one object, distinct names). FLUSH=5 is 150 events per writer in 30 segments
+each; FLUSH=1 is 100 events per writer, one segment each. same_run: all writers append to one run
+(the multiprocess executor's shape); different_runs: one run per writer. A reader in the parent
+lists the events prefix in a loop. "Happens-before pairs" are pairs of segment writes where one
+write returned before the other started; an order violation is such a pair where the earlier
+write got the higher generation. A late segment first appeared in a listing after the reader had
+already seen a higher generation: a reader tailing "after cursor N" would never return it.
+"gen - write start/end" is the generation minus the writer's wall clock (median, ms).
+
+| target | FLUSH | scenario | segments | generation collisions | happens-before pairs | order violations | late segments global / per run | reader polls | gen inside the write's time window | gen - write start ms | gen - write end ms | events/s (6 writers) | requests/event |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| emulator | 5 | same_run | 180 | 0 | 15,787 | 0 | 0 / 0 | 1,548 | 180/180 | 9.0 | -2.6 | 1,435 | 0.207 |
+| emulator | 5 | different_runs | 180 | 0 | 15,948 | 0 | 0 / 0 | 1,623 | 180/180 | 10.7 | -2.8 | 1,243 | 0.207 |
+| emulator | 1 | same_run | 600 | 0 | 178,394 | 0 | 0 / 0 | 1,217 | 600/600 | 9.2 | -4.0 | 305 | 1.010 |
+| emulator | 1 | different_runs | 600 | 0 | 178,555 | 0 | 0 / 0 | 1,538 | 600/600 | 8.4 | -3.7 | 350 | 1.010 |
+| real GCS | 5 | same_run | 180 | 0 | 15,249 | 0 | 0 / 0 | 239 | 180/180 | 68.9 | -15.4 | 256 | 0.207 |
+| real GCS | 5 | different_runs | 180 | 0 | 15,303 | 0 | 0 / 0 | 276 | 180/180 | 63.1 | -15.2 | 286 | 0.207 |
+| real GCS | 1 | same_run | 600 | 0 | 176,870 | 0 | **1 / 1** | 294 | 600/600 | 59.9 | -15.0 | 70 | 1.010 |
+| real GCS | 1 | different_runs | 600 | 0 | 176,815 | 0 | 0 / 0 | 260 | 600/600 | 54.1 | -14.9 | 73 | 1.010 |
+| real GCS (repeat 1) | 1 | same_run | 600 | 0 | 176,944 | 0 | 0 / 0 | 272 | 600/600 | 57.9 | -13.6 | 69 | 1.010 |
+| real GCS (repeat 1) | 1 | different_runs | 600 | 0 | 176,997 | 0 | 0 / 0 | 301 | 600/600 | 54.7 | -13.8 | 74 | 1.010 |
+| real GCS (repeat 2) | 1 | same_run | 600 | 0 | 176,879 | 0 | 0 / 0 | 250 | 600/600 | 51.7 | -13.4 | 82 | 1.010 |
+| real GCS (repeat 2) | 1 | different_runs | 600 | 0 | 176,955 | 0 | 0 / 0 | 273 | 600/600 | 52.7 | -13.4 | 82 | 1.010 |
+| real GCS (repeat 3) | 1 | same_run | 600 | 0 | 176,859 | 0 | 0 / 0 | 294 | 600/600 | 52.2 | -13.7 | 81 | 1.010 |
+| real GCS (repeat 3) | 1 | different_runs | 600 | 0 | 176,862 | 0 | 0 / 0 | 286 | 600/600 | 52.2 | -13.8 | 79 | 1.010 |
+
+Requests per event: 0.207 at FLUSH=5 is one segment write per 5 events plus each writer's one
+pointer read; 1.010 at FLUSH=1 is one write per event.
+
+What this shows:
+
+- **Emulator.** fake-gcs-server takes the generation from its own microsecond clock while it
+  handles the upload (always between the request's start and end, about 3 to 4 ms before the
+  response), and in 1,560 concurrently written segments it gave no collision, no order violation
+  and no late segment. That is the emulator's behaviour, not a statement about GCS.
+- **Real GCS, proven in these runs:** generations were unique across object names (0 collisions
+  in 5,160 segments over ten cases), always inside the write's own time window, and consistent
+  with real-time order: no pair where one write finished before the other started got the
+  reverse order (about 1.45 million such pairs). Generations behave as microsecond commit timestamps,
+  taken about 15 ms before the response arrives.
+- **Real GCS, disproven:** "a reader paging after cursor N never misses an event" does not hold.
+  In the first FLUSH=1 same_run case, 1 of 600 segments showed up in a listing after the reader
+  had already listed a segment of the same run with a higher generation. Three repeat runs (3,600
+  more segments) and the FLUSH=5 run (360) had none, so it is rare, but it happened. (The first
+  run did not yet record how far below the cursor that segment was; the repeats that record it saw
+  none.) The measurements fit this explanation: the generation is taken about 15 ms before the
+  write returns, so a write still in flight can carry a lower generation than a segment the
+  reader has already seen. Only writes that overlap in time are affected, so it needs several
+  processes writing at once (the multiprocess executor shape, or a reader tailing while two runs
+  write).
+- **Still open for real GCS:** whether generations can ever collide across object names (none
+  seen, not documented as impossible); the upper bound on how late a segment can appear; and
+  whether the generation stays a microsecond timestamp (the encoding only needs it below 9.22e15).
+
+Consequence for the design: a run's storage-id cursor is exact when one process writes the run
+(its segments commit one after another), and any reader that re-reads instead of tailing sees
+everything; a tail across concurrent writers can skip a segment that
+committed within milliseconds of another. Not fixed here; a reader-side settle window (do not move
+a tail cursor past generations younger than a few hundred milliseconds, or re-list a short window
+below the cursor and drop ids already returned) would close it at the cost of that much delay.
+
+### B. Read costs (`experiments/bench_v2.py`)
+
+Seeded runs (two job names, a tag `k` with 5 values) and one materialization of one asset per
+run. v2 runs are spread 10 per UTC day going back from today, as low-volume pipelines would
+produce them. Median of 3 calls; cold is a fresh storage object (new process), warm is the same
+object again. "v1" is the old layout measured in the same script run, so the two columns are
+comparable (the older tables above are from other days).
+
+| runs | call | cold ms v1 → v2, emulator | cold ms v1 → v2, real GCS | cold requests v1 → v2 (real) | warm ms v1 → v2, real GCS | warm requests v1 → v2 (real) |
+| ---: | --- | --- | --- | --- | --- | --- |
+| 10 | `get_runs(limit=25)` | 136 → 132 | 545 → 947 | 16 → 19 | 42 → 181 | 1 → 4 |
+| 10 | `get_runs()` | 111 → 131 | 742 → 848 | 16 → 16 | 44 → 57 | 1 → 1 |
+| 10 | `get_run_records(limit=25)` | 121 → 162 | 670 → 979 | 16 → 19 | 46 → 180 | 1 → 4 |
+| 10 | `get_run_records()` | 83 → 95 | 757 → 651 | 16 → 16 | 48 → 49 | 1 → 1 |
+| 10 | `get_runs(job_name, tag k=1, limit=25)` | 77 → 30 | 623 → 584 | 16 → 5 | 42 → 190 | 1 → 4 |
+| 10 | `get_runs_count()` | 61 → 8 | 750 → 295 | 16 → 1 | 44 → 44 | 1 → 1 |
+| 10 | `get_runs(run_ids=[one])` | 8 → 16 | 298 → 339 | 1 → 2 | 41 → 44 | 1 → 1 |
+| 10 | `get_latest_materialization_events([asset])` | 65 → 11 | 587 → 316 | 12 → 1 | 90 → 50 | 2 → 1 |
+| 10 | `get_asset_records([asset])` | 66 → 16 | 633 → 286 | 13 → 1 | 120 → 41 | 3 → 1 |
+| 100 | `get_runs(limit=25)` | 606 → 226 | 1233 → 1012 | 106 → 31 | 71 → 227 | 1 → 6 |
+| 100 | `get_runs()` | 476 → 677 | 1302 → 1025 | 106 → 106 | 74 → 77 | 1 → 1 |
+| 100 | `get_run_records(limit=25)` | 484 → 189 | 1109 → 926 | 106 → 31 | 64 → 248 | 1 → 6 |
+| 100 | `get_run_records()` | 647 → 638 | 1273 → 1041 | 106 → 106 | 65 → 74 | 1 → 1 |
+| 100 | `get_runs(job_name, tag k=1, limit=25)` | 585 → 204 | 1121 → 1145 | 106 → 24 | 76 → 595 | 1 → 14 |
+| 100 | `get_runs_count()` | 645 → 47 | 1095 → 297 | 106 → 1 | 66 → 72 | 1 → 1 |
+| 100 | `get_runs(run_ids=[one])` | 16 → 20 | 275 → 332 | 1 → 2 | 38 → 39 | 1 → 1 |
+| 100 | `get_latest_materialization_events([asset])` | 394 → 16 | 1100 → 268 | 102 → 1 | 106 → 36 | 2 → 1 |
+| 100 | `get_asset_records([asset])` | 436 → 16 | 1134 → 258 | 103 → 1 | 140 → 38 | 3 → 1 |
+| 1000 | `get_runs(limit=25)` | 5295 → 259 | 5871 → 765 | 1007 → 31 | 208 → 298 | 2 → 6 |
+| 1000 | `get_runs()` | 4905 → 4632 | 6045 → 5396 | 1007 → 1007 | 258 → 284 | 2 → 2 |
+| 1000 | `get_run_records(limit=25)` | 4790 → 155 | 5667 → 902 | 1007 → 31 | 215 → 263 | 2 → 6 |
+| 1000 | `get_run_records()` | 5043 → 4113 | 5407 → 5849 | 1007 → 1007 | 198 → 261 | 2 → 2 |
+| 1000 | `get_runs(job_name, tag k=1, limit=25)` | 4772 → 310 | 5445 → 2021 | 1007 → 55 | 182 → 1316 | 2 → 30 |
+| 1000 | `get_runs_count()` | 4733 → 122 | 5154 → 687 | 1007 → 2 | 208 → 269 | 2 → 2 |
+| 1000 | `get_runs(run_ids=[one])` | 12 → 12 | 277 → 405 | 1 → 2 | 36 → 41 | 1 → 1 |
+| 1000 | `get_latest_materialization_events([asset])` | 4201 → 8 | 5294 → 277 | 1002 → 1 | 204 → 40 | 2 → 1 |
+| 1000 | `get_asset_records([asset])` | 3838 → 11 | 4910 → 276 | 1003 → 1 | 226 → 41 | 3 → 1 |
+
+Reading it:
+
+- **Default-order queries with a limit no longer read every run.** At 1,000 runs on real GCS a
+  cold `get_runs(limit=25)` is 31 requests and about 0.8 s against 1,007 requests and 5.9 s
+  (v1). The 31 are 3 directory listings (years, months, days), 3 date listings (the page fills
+  after two dates, then one more date is read) and 25 bodies.
+- **Counts and filters are answered from listing metadata.** `get_runs_count()` is one listing
+  (2 requests at 1,000 runs, where GCS pages at 1,000). The filtered query walks back through dates
+  until 25 runs match: 55 requests cold at 1,000 runs (2.0 s on real GCS, against 5.4 s).
+- **Asset lookups read one object.** `get_latest_materialization_events` and `get_asset_records`
+  for one asset are 1 request (about 0.28 s cold, 0.04 s warm on real GCS) at every size, against
+  one GET per stored event in v1 (5.3 s cold at 1,000 runs).
+- **What got worse.** Warm limited and filtered queries re-list the date directories every call:
+  4 to 6 requests warm for `get_runs(limit=25)` (v1: 1 to 2), and 30 for the filtered walk at
+  1,000 runs (1.3 s on real GCS against 0.18 s for v1's one cached listing). Single-run lookup is
+  2 requests cold (pointer, then run) instead of 1; the pointer is cached after that. Unfiltered,
+  unlimited `get_runs()` still reads every body, as it must return them all.
+
+### C. Write costs (`experiments/bench_v2.py`)
+
+`add_run` (median of 5 sequential calls on the seeded prefix):
+
+| runs | layout | emulator median ms | real GCS median ms | real GCS max ms | requests |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 10 | v1 | 12.5 | 197.1 | 447.4 | 3 |
+| 10 | v2 | 8.4 | 184.7 | 415.5 | 2 |
+| 100 | v1 | 16.4 | 218.2 | 450.5 | 3 |
+| 100 | v2 | 11.5 | 141.2 | 417.8 | 2 |
+| 1000 | v1 | 53.2 | 190.7 | 464.2 | 3 |
+| 1000 | v2 | 36.5 | 130.8 | 335.5 | 2 |
+
+v2 `add_run` is 2 requests (create the `by-id/` pointer, create the run object) instead of 3
+(read counter, CAS counter, create the run object), and no request goes to a shared object, so the
+1-per-second cap on `meta/run_counter` is gone.
+
+A 500-event run written through the storage by one process: run start, 479 log lines, 18
+materializations of one asset spread through the run, step success and run success.
+
+| layout | target | events stored | wall s | events/s | requests | requests/event | segments | latest-document writes |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| v1 | emulator | 500 | 3.20 | 156 | 500 | 1.000 | - | - |
+| v2 | emulator | 500 | 0.14 | 3526 | 25 | 0.050 | 21 | 2 |
+| v1 | real GCS | 500 | 37.86 | 13 | 500 | 1.000 | - | - |
+| v2 | real GCS | 500 | 1.97 | 254 | 27 | 0.054 | 21 | 3 |
+
+v2 wrote 21 segments: one at run start, one per materialization (each flushes immediately with
+the log lines buffered before it), one for the step success and one for the run success. The 18
+materializations of the same asset cost 2 to 3 latest-document writes instead of 18: a key updated
+less than 1 s ago by this process waits for the background thread, which folds the queued events
+into one compare-and-swap (the end-of-run `dispose()` forces the rest out). On real GCS that is
+254 events/s against 13 (v1, one request per event), and 0.054 requests per event against 1.
+
+### D. Crash test (`experiments/crash_test.py`)
+
+A `dagster job execute` process (in-process executor) logs one asset materialization, then 20
+log lines, then sleeps; 0.3 s after the last log line (inside `flush_seconds`) the script signals
+its process group and reads back from a fresh process. Emulator and real GCS gave the same
+result.
+
+| signal | exit | run status after | events stored | the 20 log lines | materialization | latest document vs history | repair needed |
+| --- | --- | --- | ---: | --- | --- | --- | --- |
+| SIGKILL | -9 | `STARTED`, no end time | 7 (run start, engine and resource events, step start, materialization) | all 20 lost | stored | consistent | the run stays `STARTED` until someone marks it failed (as with any storage and no run monitoring); nothing in the bucket is corrupt |
+| SIGTERM | 1, after 1.2 s | `FAILURE`, end time set | 31 | all 20 stored | stored | consistent | none |
+
+- **SIGKILL** loses exactly the buffered events: everything after the last immediate flush. The
+  materialization was written at once (with the step start and everything before it), and the
+  latest document matched the history. The run record is readable; it just never reaches a final
+  status. Up to `flush_seconds` (2 s) of non-critical events can be lost this way, plus up to
+  `flush_events` - 1 if they arrived faster.
+- **SIGTERM** is handled by Dagster itself during execution: `capture_interrupts` maps SIGTERM to
+  the SIGINT handler (`_utils/interrupts.py:18`, via `_replace_interrupt_signal`), so the step
+  fails, the run writes `STEP_FAILURE` and `PIPELINE_FAILURE` (both immediate flushes, which take
+  the buffered log lines along) and `dispose()` runs. The storage's own SIGTERM hook (flush, then
+  die of SIGTERM) only matters in processes where nothing else handles SIGTERM.
+- A crash between a segment write and its latest-document update would leave the document behind
+  the history; `reindex_assets()` rebuilds every latest document from the segments. That window
+  was not hit in these runs.
+
+### E. Upstream suites
+
+`uv run pytest -n 8`, cells are passed / failed / skipped (TestRunStorage 53 items,
+TestEventLogStorage 150).
+
+| layout | read mode | target | TestRunStorage | TestEventLogStorage |
+| --- | --- | --- | --- | --- |
+| v1 (before this work) | - | emulator and real GCS | 40 / 8 / 5 | 102 / 24 / 24 |
+| v1 (re-run on this branch) | - | emulator | 40 / 8 / 5 | 102 / 24 / 24 |
+| v2 (default) | buffer (default) | emulator | 40 / 8 / 5 | 101 / 25 / 24 |
+| v2 | flush | emulator | not run | 102 / 24 / 24 |
+| v2 (default) | buffer | real GCS, before the in-flight fix below | 40 / 8 / 5 | 100 / 26 / 24 |
+| v2 (default) | buffer | real GCS | 40 / 8 / 5 | 101 / 25 / 24 |
+| v2 | flush | real GCS (before the in-flight fix) | 40 / 8 / 5 | 102 / 24 / 24 |
+
+The failing test ids are identical on the emulator and real GCS for every row after the fix
+(diffed name by name). The real-GCS suites took about 5 minutes each (`-n 8`).
+
+Changed tests, v2 against v1:
+
+- **Bug found on real GCS and fixed:** `test_get_latest_tags_by_partition[ASSET_OBSERVATION]`
+  failed on real GCS only (`:3747`). A coalesced latest-document update taken off the local queue
+  was invisible to readers in the same process until its compare-and-swap landed; real GCS writes
+  are slow enough for a read to fall into that window. Readers now merge in-flight batches and
+  snapshot the queue before reading the object; the test passes on both targets.
+
+- **TestRunStorage: no change.** Same 8 failures (5 backfill and 2 heartbeat stubs, the alembic
+  revision). No run storage test needs a dense, counter-based `storage_id`: the pointer generation
+  orders runs correctly for every test. The stubbed `get_backfills` now returns `[]`, but the
+  backfill tests still fail on `add_backfill`.
+- **TestEventLogStorage, `test_event_log_storage_watch`: newly failing in `read_mode: buffer`.**
+  The test reads four events (three of them still buffered, so provisional ids), then pages with a
+  storage-id cursor, which flushes the buffer, and compares the records it gets with the earlier
+  ones: the events now carry their real ids, so the `EventLogRecord`s differ
+  (`tests/upstream/event_log_storage.py:609`). It passes with `read_mode: flush`. This is the cost
+  of the provisional ids that "include the unflushed buffer in reads" needs.
+- **`test_get_latest_asset_partition_materialization_attempts_without_materializations_event_ids`:
+  still failing, now earlier.** In buffer mode it fails at `:4571` (a planned event's provisional
+  id is compared after a cursor read flushed it, same cause as above); in flush mode it fails where
+  it did before, at `:4596`, on `bar_event_id + 1` (dense ids).
+- **`test_get_materialized_partitions`, `test_get_maximum_record_id`: still failing, same cause
+  as before** (`after_cursor=9999999999` as "after everything" at `:3412`; `index + 10` at
+  `:5246`): generation ids are about 1.8e18 and not consecutive.
+- Every other failure is a stub, as before (asset checks 11, dynamic partitions 7, data version
+  partitions 3).
+
+Tests that the latest documents now serve: 34 upstream test functions (42 items with
+parametrization) call a method that v2 answers from the latest documents (`all_asset_keys`,
+`has_asset_key`, `get_asset_records`, `get_latest_materialization_events`,
+`get_materialized_partitions`, `get_latest_storage_id_by_partition`, `get_latest_tags_by_partition`,
+`get_latest_asset_partition_materialization_attempts_without_materializations`,
+`get_latest_planned_materialization_info`). Run on their own: 37 passed, 2 failed, 3 skipped; the 2
+failures are the dense-id tests above and the 3 skips are capability skips that were skipped
+before. All 37 passed in v1 too, by scanning history. Among them: `test_asset_wipe`,
+`test_asset_record_run_id_wiped`, `test_last_run_id_updates_on_materialization_planned`,
+`test_get_latest_storage_ids_by_partition`, `test_get_latest_tags_by_partition`,
+`test_get_latest_data_version_by_partition`,
+`test_partitions_methods_on_materialization_planned_event_with_partitions_subset`,
+`test_external_asset_event`. Queries with a `before_cursor` (materialized partitions, latest tags)
+still scan history: the document only knows the latest event per partition.
+
+### F. Smoke example (`examples/two_assets/smoke.py`, v2, GCS IO manager)
+
+| job | executor | emulator: result, wall s, requests (v1 / v2) | real GCS: result, wall s, requests (v2) |
+| --- | --- | --- | --- |
+| `raw_inproc` partition a | in_process | SUCCESS, 5.2 / 6.0 s, 39 / 31 | SUCCESS, 9.9 s, 31 |
+| `raw_multi` partition b | multiprocess | SUCCESS, 10.8 / 11.0 s, 41 / 33 | SUCCESS, 16.5 s, 33 |
+| `summary_inproc` | in_process | SUCCESS, 5.9 / 5.6 s, 83 / 35 | SUCCESS, 10.1 s, 34 |
+| `summary_multi` | multiprocess | SUCCESS, 11.8 / 11.1 s, 112 / 37 | SUCCESS, 16.6 s, 37 |
+
+Read-back through a fresh instance on both targets: 4 runs SUCCESS with 16 / 18 / 21 / 23 events
+(the same counts as v1), 2 processes in each multiprocess run, no timestamp inversion in
+storage-id order, asset keys [raw, summary], materialized partitions of `raw` = {a, b}, 4 planned
+events. The read-back cost 45 to 47 requests (v1: 100); the bucket held 43 to 45 objects per smoke
+run (v1: 94). The `summary` jobs fell from 83 / 112 requests to 35 / 37 because Dagster's input
+version lookups now read the latest document instead of every event.
+
+### G. Read-only webserver (`experiments/webserver_walk.py`)
+
+Seeded with one smoke run (4 runs, 2 assets), then `dagster-webserver --read-only` on a free
+localhost port with a temporary `DAGSTER_HOME`, queried through `/graphql` with queries shaped
+like the UI pages' (runs list and runs feed, one run with stats, step stats and logs, the asset
+catalog, one asset with materializations, partitions and staleness, instance and daemon health).
+Latency is the HTTP round trip (first call, then median of 3); requests are bucket requests made
+by the webserver process for that query.
+
+| query (UI page) | emulator ms first / median | real GCS ms first / median | bucket requests first / median (real) | failures |
+| --- | --- | --- | --- | --- |
+| runs list (runsOrError, limit 25) | 37 / 37 | 187 / 191 | 4 / 4 | none |
+| runs feed (runsFeedOrError + count) | 47 / 58 | 240 / 240 | 5 / 5 | none |
+| run tags (runTagKeysOrError) | 23 / 23 | 48 / 48 | 1 / 1 | none |
+| one run (runOrError + stats + stepStats) | 81 / 66 | 329 / 448 | 6 / 6 | none |
+| one run logs (logsForRun, first page) | 32 / 38 | 154 / 110 | 2 / 2 | none |
+| one run logs (logsForRun, tail after cursor) | 30 / 22 | 95 / 98 | 2 / 2 | none |
+| asset catalog (assetsOrError + assetNodes) | 18 / 18 | 77 / 67 | 1 / 1 | none |
+| asset catalog latest info (assetsLatestInfo) | 33 / 41 | 179 / 113 | 5 / 4 | none |
+| asset records (assetRecordsOrError) | 14 / 14 | 44 / 44 | 1 / 1 | none |
+| one asset (assetOrError, materializations) | 143 / 69 | 762 / 499 | 28 / 10 | none |
+| one asset (assetNodeOrError, partitions) | 57 / 57 | 366 / 368 | 8 / 8 | none |
+| unpartitioned asset node (summary) | 52 / 52 | 313 / 332 | 7 / 7 | none |
+| instance concurrency limits (deployment page) | 11 / 11 | 16 / 15 | 0 / 0 | none |
+| instance and health | 20 / 20 | 44 / 44 | 0 / 0 | none |
+
+Before the `get_backfills` / `get_concurrency_keys` change, two queries failed outright:
+`runsFeedOrError` / `runsFeedCountOrError` (the UI's Runs page) on
+`GCSRunStorageV2.get_backfills` (`NotSupportedByGCSStorage`), and `instance.concurrencyLimits` (the
+deployment page) on `GCSEventLogStorageV2.get_concurrency_keys`. After it, no query raised and the
+webserver logged no traceback. The most expensive page is one asset's event history (28 requests
+cold): `assetMaterializations` and `assetEventHistory` still list and read every segment.
+
+### Dagster's assumptions about event ids and visibility (layout v2)
+
+Paths are in the installed `dagster` 1.13.31 package.
+
+| place | what it assumes | v2 |
+| --- | --- | --- |
+| `_core/storage/event_log/base.py:435`, `_core/instance/methods/event_methods.py:272`-`275` | `store_event` / `store_event_batch` return nothing | the id is not needed at store time |
+| `_core/execution/plan/execute_step.py:706`-`711`, `:739`; `_core/execution/context/data_version_cache.py:105`, `:146` | inside a step, the storage id of a materialization stored moments earlier is read back (through `get_asset_records`) and written into the next asset's `dagster/input_event_pointer/...` tag | materializations and observations flush immediately, so the id read back is real; a buffered event's provisional id would have been persisted into tags |
+| `_core/execution/plan/plan.py:1229` (`should_skip_step`, used when steps run without a run-level process) | a step sees the upstream step's `STEP_OUTPUT` events, written by another process | the upstream step's terminal event flushes immediately and takes its outputs along, and each step worker flushes on `dispose()` (`_core/executor/multiprocess.py:78`, `with DagsterInstance.from_ref(...)`) |
+| `_core/instance/methods/event_methods.py:296`-`299` | after storing a run status event, `handle_run_event` and `get_run_by_id` read the run back | run storage, unbuffered; status events also flush immediately |
+| `_core/executor/step_delegating/step_delegating_executor.py:93` | the run worker tails its own run with a storage-id cursor while step workers write | provisional cursors are mapped to real ids after a flush; with concurrent writers a tail can still skip a late segment (experiment A) |
+| `_core/definitions/declarative_automation/automation_condition_evaluator.py:57`, `_core/execution/asset_backfill.py:1488` | `get_maximum_record_id()` is a high-water mark | same caveat as the tail (no daemon here) |
+| `_core/event_api.py` `EventLogCursor` (used by `get_records_for_run` and `watch`) | ids increase in commit order | true for generation ids within the precision of experiment A; not for buffered events, which get their id only at flush |
+
+### Design decisions
+
+- **Flush thresholds 50 events / 2 s**: small enough that a hard kill loses at most 2 s of logs,
+  large enough that a chatty step costs about one write per 50 lines; segments stay far below the
+  1,000-line cap.
+- **Events keyed by date, then run** (`events/YYYY/MM/DD/<run_id>/`), with the run's creation date
+  from its `by-id/` pointer: a run and its events share one date, so a date prefix can be expired
+  as a unit, and a run past midnight is never split. Writers read the pointer once per process per
+  run (1 GET); events for a run with no pointer get an `event-runs/<run_id>` date pointer.
+- **A `by-id/<run_id>` pointer object** rather than the date in metadata: metadata can only be
+  found by listing, the pointer is one GET (cached forever, it never changes), and it doubles as
+  the create-only uniqueness check and, through its generation, the run's `storage_id`.
+- **Run date = date of the `add_run` call, also for `add_historical_run`**: `storage_id` is
+  insertion order, and newest-first early stop needs date order and id order to agree.
+- **One extra date after the page is full**: covers a writer clock that disagrees with the server
+  near midnight (the date is the writer's, the id the server's).
+- **Indexed run columns in custom metadata** (tags only when under 4,000 bytes of JSON, else the
+  body is read for tag filters): makes sorting, counting and filtering listing-only.
+- **Latest documents coalesced to about one write per second per asset per process** under
+  compare-and-swap (412: re-read and merge, up to 30 attempts; 429: the store's backoff). The merge
+  keeps the higher storage id per slot and partition, so two runs updating the same asset in either
+  order converge on the newest event. Under sustained contention each writer gets about one write
+  per second on that object, and coalescing keeps one writer's burst to a few writes. Readers in
+  the writing process merge queued updates and buffered events, so they never see the lag; other
+  processes can see a document up to about 1 s behind for a burst of materializations of one asset.
+- **`read_mode: buffer` by default**, as specified; `read_mode: flush` passes one more upstream test
+  and keeps every id final, at the cost of a write before reads in a writing process.
+- **SIGTERM hook only when the process has none**: never overrides Dagster's or the
+  application's handler.
+- **Compaction (item 5) not done.**

@@ -224,8 +224,17 @@ class GCSRunStorage(RunStorage):
             return cached[1]
         return self._parse(key, data, gen)
 
+    def _key(self, run_id: str) -> str | None:
+        """Object key of a run (None when the layout cannot locate it)."""
+        return _run_key(run_id)
+
+    def _write_row(self, key: str, row: _RunRow, if_generation_match: int | None) -> int:
+        return self.store.write(key, row.to_bytes(), if_generation_match=if_generation_match)
+
     def _read_row(self, run_id: str) -> tuple[_RunRow, int] | None:
-        key = _run_key(run_id)
+        key = self._key(run_id)
+        if key is None:
+            return None
         got = self.store.read(key)
         if got is None:
             with self._cache_lock:
@@ -257,17 +266,18 @@ class GCSRunStorage(RunStorage):
 
     def _update_row(self, run_id: str, fn: Callable[[_RunRow], _RunRow | None]) -> _RunRow | None:
         """CAS-guarded update of one run object. Returns the new row, or None if run missing."""
-        key = _run_key(run_id)
         for attempt in range(CAS_MAX_ATTEMPTS):
             current = self._read_row(run_id)
             if current is None:
                 return None
+            key = self._key(run_id)
+            assert key is not None
             row, gen = current
             new_row = fn(row)
             if new_row is None:
                 return row
             try:
-                new_gen = self.store.write(key, new_row.to_bytes(), if_generation_match=gen)
+                new_gen = self._write_row(key, new_row, gen)
             except PreconditionFailed:
                 _backoff(attempt)
                 continue
@@ -565,11 +575,12 @@ class GCSRunStorage(RunStorage):
     @stub("daemon heartbeats: no daemon in the supported model")
     def wipe_daemon_heartbeats(self) -> None: ...
 
-    @stub("backfills: not needed for the target use")
-    def get_backfills(self, filters=None, cursor=None, limit=None, status=None): ...
+    def get_backfills(self, filters=None, cursor=None, limit=None, status=None):
+        # Empty rather than raising: the UI's runs feed merges runs with backfills.
+        return []
 
-    @stub("backfills: not needed for the target use")
-    def get_backfills_count(self, filters=None) -> int: ...
+    def get_backfills_count(self, filters=None) -> int:
+        return 0
 
     def get_backfill(self, backfill_id: str):
         # None rather than raising: callers probe for a backfill tag on ordinary runs.

@@ -108,13 +108,19 @@ def pytest_unconfigure(config):
 def storage_config():
     """Config for GCSDagsterStorage with a unique prefix per test.
 
-    EVENT_ID_SCHEME (block | time | runseq) overrides the storage's default id scheme. Against
+    LAYOUT (v1 | v2) overrides the storage's default layout and EVENT_ID_SCHEME its default id
+    scheme (v2: generation | time | block; v1: time | block | runseq); READ_MODE (buffer | flush)
+    sets v2's read mode. Against
     a real bucket the test's prefix is deleted when the test ends.
     """
     base = os.environ.get(SESSION_PREFIX_ENV, "t")
     config = {"bucket": _bucket(), "prefix": f"{base}/{uuid.uuid4().hex}"}
     if os.environ.get("EVENT_ID_SCHEME"):
         config["event_id_scheme"] = os.environ["EVENT_ID_SCHEME"]
+    if os.environ.get("LAYOUT"):
+        config["layout"] = os.environ["LAYOUT"]
+    if os.environ.get("READ_MODE"):
+        config["read_mode"] = os.environ["READ_MODE"]
     yield config
     if real_bucket():
         delete_prefix(config["bucket"], config["prefix"])

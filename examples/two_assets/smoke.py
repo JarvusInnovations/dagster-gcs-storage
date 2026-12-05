@@ -1,9 +1,10 @@
 """End-to-end smoke test: materialize via the CLI with both executors, read back fresh.
 
-    STORAGE_EMULATOR_HOST=http://127.0.0.1:4443 uv run python examples/two_assets/smoke.py [scheme] [io]
-    DAGSTER_GCS_TEST_BUCKET=<bucket> uv run python examples/two_assets/smoke.py [scheme] [io]
+    STORAGE_EMULATOR_HOST=http://127.0.0.1:4443 uv run python examples/two_assets/smoke.py [scheme] [io] [layout]
+    DAGSTER_GCS_TEST_BUCKET=<bucket> uv run python examples/two_assets/smoke.py [scheme] [io] [layout]
 
-scheme is the event id scheme (time, block, runseq; default time). io is ``gcs`` (default:
+layout is the storage layout (v2, the default, or v1). scheme is the event id scheme (v2:
+generation, time, block; v1: time, block, runseq; default: the layout's default). io is ``gcs`` (default:
 asset outputs go through dagster-gcp's GCSPickleIOManager into the same bucket) or ``fs``
 (Dagster's default filesystem IO manager under $DAGSTER_HOME).
 
@@ -35,18 +36,20 @@ def count_requests(path: Path) -> tuple[int, int, dict[str, int]]:
 
 
 def main() -> int:
-    scheme = sys.argv[1] if len(sys.argv) > 1 else "time"
     io = sys.argv[2] if len(sys.argv) > 2 else "gcs"
+    layout = sys.argv[3] if len(sys.argv) > 3 else "v2"
+    scheme = sys.argv[1] if len(sys.argv) > 1 else ("generation" if layout == "v2" else "time")
+    keep = os.environ.get("SMOKE_KEEP")  # leave the bucket prefix in place (for the webserver walk)
     bucket = bucket_for("dagster-gcs-storage-smoke")
     prefix = session_prefix("smoke")
-    print(f"target: {target_name()}  scheme={scheme}  io={io}  prefix={prefix}")
+    print(f"target: {target_name()}  layout={layout}  scheme={scheme}  io={io}  prefix={prefix}")
 
     home = tempfile.mkdtemp(prefix="dagster-home-")
     counts_dir = Path(tempfile.mkdtemp(prefix="smoke-requests-"))
     (Path(home) / "dagster.yaml").write_text(
         (HERE / "dagster.yaml.template")
         .read_text()
-        .format(bucket=bucket, prefix=f"{prefix}/dagster", scheme=scheme)
+        .format(bucket=bucket, prefix=f"{prefix}/dagster", scheme=scheme, layout=layout)
     )
     pythonpath = [str(HERE / "_reqcount")]
     if os.environ.get("PYTHONPATH"):
@@ -131,7 +134,11 @@ def main() -> int:
         )
         print(f"DAGSTER_HOME besides dagster.yaml: {left or 'nothing'}")
     finally:
-        print(f"cleanup: deleted {delete_prefix(bucket, prefix)} objects under {prefix}/")
+        if keep:
+            print(f"kept: {prefix}/ (SMOKE_KEEP set; delete it when done)")
+            Path(keep).write_text(f"{bucket}\n{prefix}\n")
+        else:
+            print(f"cleanup: deleted {delete_prefix(bucket, prefix)} objects under {prefix}/")
         shutil.rmtree(home, ignore_errors=True)
         shutil.rmtree(counts_dir, ignore_errors=True)
     print(f"failures={failures}")

@@ -6,6 +6,7 @@ storage:
     config:
       bucket: {bucket}
       prefix: {prefix}
+      layout: {layout}
       event_id_scheme: {scheme}
 
 # Compute logs would otherwise go to local disk. (A GCS compute log manager exists in
