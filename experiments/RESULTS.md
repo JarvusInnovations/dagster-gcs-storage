@@ -36,6 +36,10 @@ A test that errors in setup counts as failed.
 | 2026-12-04 | cursor relist, emulator, READ_MODE=flush | 40 / 8 / 5 | 102 / 24 / 24 |
 | 2026-12-04 | cursor relist, real GCS bucket | 40 / 8 / 5 | 101 / 25 / 24 |
 | 2026-12-04 | cursor relist, real GCS bucket, READ_MODE=flush | 40 / 8 / 5 | 102 / 24 / 24 |
+| 2026-12-05 | backfills (PR 1), emulator | 50 / 3 / 0 | 101 / 25 / 24 |
+| 2026-12-05 | backfills, emulator, READ_MODE=flush | 50 / 3 / 0 | 102 / 24 / 24 |
+| 2026-12-05 | backfills, real GCS bucket | 50 / 3 / 0 | 101 / 25 / 24 |
+| 2026-12-05 | backfills, real GCS bucket, READ_MODE=flush | 50 / 3 / 0 | 102 / 24 / 24 |
 <!-- scores:end -->
 
 ## Emulator check (`experiments/precondition_probe.py`, formerly `emulator_probe.py`)
@@ -1432,3 +1436,63 @@ The smoke example passed on both targets: 4 runs SUCCESS with 16 / 18 / 21 / 23 
 processes per multiprocess run, no timestamp inversion, no late-segment warning; 36 / 41 / 40 / 44
 requests per job on the emulator and 37 / 42 / 41 / 46 on real GCS, read-back 51 and 55 (as with
 generation claims alone, within one request).
+## Daemon gaps
+
+A trial of a real pipeline (dbt through Dagster, 21 static multi-partition keys, the in-process
+executor, a 6-hourly schedule, runs and partition backfills launched over GraphQL, the
+QueuedRunCoordinator and a daemon) ran on this backend. Materializations from the command line
+worked end to end; backfills, schedules, sensors, daemon heartbeats, asset check reads and the
+queued coordinator's concurrency reads did not. This section records what was built to close
+those gaps and what it measured. The demonstrations use `experiments/daemon_demo.py`: a real
+`dagster-webserver` (bound to 127.0.0.1) and `dagster-daemon run` over the bucket, driven over
+GraphQL the way the UI drives them, with the QueuedRunCoordinator (`max_concurrent_runs: 4`) and
+the definitions in `examples/daemon_demo/`.
+
+### Backfills (`backfills.py`)
+
+```
+backfills/<quoted backfill id>.json   serialized PartitionBackfill; status, timestamp, job name,
+                                      partition set selector id, tags (when under 4,000 bytes as
+                                      JSON) and insertion order in custom metadata
+```
+
+`add_backfill` is one create-only write (a second add of the same id raises). `update_backfill`
+lists the object (1 request, which gives its generation and insertion order) and writes it back
+with that generation as the precondition, retrying on a conflict; updating a backfill that is
+not stored raises, as with the SQL storages. Semantics stay last-writer-wins, as in SQL: the
+precondition makes sure the update never recreates a deleted backfill. `get_backfill` is one
+read. `get_backfills` and `get_backfills_count` list `backfills/` (1 request per 1,000
+backfills), filter and order from metadata, and read only the bodies they return that are not
+cached at their current generation; a tag filter reads bodies only for backfills whose tags did
+not fit in metadata. Order is insertion order, newest first, from the add time in nanoseconds on
+the adding host (ties by id). The BackfillDaemon writes a backfill about once per iteration
+(every 30 s), far under the one-write-per-second limit on an object.
+
+Upstream run storage suite: `test_backfill`, `test_backfill_status_filtering`,
+`test_backfill_selector_id_filtering`, `test_backfill_created_time_filtering` and
+`test_get_runs_not_in_backfills` went from failed to passed. The test class now also declares the
+backfill filters the backend supports (tags, job name, backfill ids, counts), so
+`test_backfill_simple_tags_filtering`, `test_backfill_tags_on_runs_not_backfills_filtering`,
+`test_backfill_tags_filtering_multiple_results`, `test_backfill_simple_job_name_filtering` and
+`test_backfill_id_filtering` went from skipped to passed. Run storage: 40 / 8 / 5 to 50 / 3 / 0
+on the emulator and on real GCS, in both read modes. The event log suite is unchanged (101 / 25 /
+24 buffer, 102 / 24 / 24 flush), with the same failing tests as before. Remaining run storage
+failures: `test_add_heartbeat`, `test_wipe_heartbeats` (heartbeats, next section) and
+`test_alembic_stamp` (expects a SQL alembic revision; by design).
+
+Partition backfill over all 21 keys of the multi-partitioned asset, launched with GraphQL
+`launchPartitionBackfill` and carried by `dagster-daemon run` (BackfillDaemon, then the
+QueuedRunCoordinator's dequeuer):
+
+| target | launch | REQUESTED to COMPLETED_SUCCESS | runs | partitions materialized | bucket requests, launch to done |
+| --- | --- | ---: | --- | --- | --- |
+| emulator | 2 requests | 143 s | 21, all SUCCESS | 21 of 21 | 1,427 (daemon 735, runs 399, webserver 224, code servers 69) |
+| real GCS | 8 requests | 725 s | 21, all SUCCESS | 21 of 21 | 1,965 (daemon 1,083, runs 399, webserver 401, code servers 82) |
+
+The host was heavily loaded during the real GCS run (load average above 40 from other work), so
+the 725 s is mostly run process start-up, not storage; each run costs 19 bucket requests in both
+targets.
+
+`partitionBackfillsOrError` lists the backfill with its final status. The daemon still logged
+errors from the gaps that the next sections close (heartbeats, schedule storage, `get_pool_limits`,
+`get_freshness_state_records`); none stopped the backfill.

@@ -65,8 +65,9 @@ Two layouts are selectable with `layout`:
   run monitoring. Within the writing process, reads include its unwritten events
   (`read_mode: buffer`, with provisional ids that change once written) or write them first
   (`read_mode: flush`).
-- **No daemon.** No schedules, sensors, backfills, run queue, concurrency pools or daemon
-  heartbeats. Schedule storage is `None`.
+- **Backfills** are stored (one object per backfill, see "Layout"), so partition backfills
+  launched from the UI or GraphQL run under `dagster-daemon`. No schedules, sensors, concurrency
+  pools or daemon heartbeats yet: schedule storage is `None`.
 - Reads list objects and filter in memory. v2 sorts and filters runs from listing metadata and
   reads only the run bodies it returns; event history queries still list every segment. That is
   fine for hundreds or a few thousand runs, not for high-volume deployments.
@@ -115,6 +116,7 @@ assets/wipes/<asset key>                     asset wipe tombstones
 snapshots/<snapshot_id>                      job and execution plan snapshots, content-addressed
 kv/<key>                                     daemon cursor key-value pairs
 gens/<generation>                            claim marker: names the segment that owns the generation
+backfills/<backfill_id>.json                 one object per backfill; filter columns in custom metadata
 ```
 
 `YYYY/MM/DD` is the UTC date the run was added; a run that runs past midnight keeps its events
@@ -168,6 +170,7 @@ uv run python experiments/bench_v2.py            # v2 B and C: read and write co
 uv run python experiments/crash_test.py          # v2 D: kill -9 and SIGTERM mid-run
 uv run python examples/two_assets/smoke.py       # v2 F: end-to-end materialization, both executors
 uv run python experiments/webserver_walk.py      # v2 G: read-only webserver queried through GraphQL
+uv run python experiments/daemon_demo.py         # webserver + daemon driven over GraphQL (backfill, ...)
 
 # Suites with the old layout, or v2 flushing before reads:
 LAYOUT=v1 uv run pytest -n 8
