@@ -21,7 +21,8 @@ Phases (default: all of them, in this order):
   ``assetPartitionStatuses`` and ``partitionStats``) three times, counting bucket requests.
 - ``compact``: count objects per prefix, run ``python -m dagster_gcs_storage compact`` against
   the instance while the webserver and the daemon keep running, count again, and check that the
-  runs list, every run's logs and the asset's partition status read the same through GraphQL.
+  logs of every run that had finished and the asset's partition status read the same through
+  GraphQL (the schedule from ``schedule`` keeps starting runs meanwhile).
 
 Every phase ends with the daemon health the UI shows. Instance: examples/daemon_demo
 (dagster.yaml.template rendered into a temporary DAGSTER_HOME, QueuedRunCoordinator, in-process
@@ -513,8 +514,12 @@ class Demo:
             self.say(f"- `{k}` {before_inv.get(k, 0)} -> {after_inv.get(k, 0)}")
         self.say(f"- all {sum(before_inv.values())} -> {sum(after_inv.values())}")
         after = self.run_logs()
-        same = before == after and stats_before == self.gql(q, {"k": {"path": [ASSET]}})
-        self.say(f"runs list, {len(after)} runs' logs and partition stats unchanged: {same}")
+        # The schedule keeps starting runs: compare the runs that had finished before the pass.
+        done = {r for r, (st, _) in before.items() if st in ("SUCCESS", "FAILURE", "CANCELED")}
+        same = (all(after.get(r) == before[r] for r in done)
+                and stats_before == self.gql(q, {"k": {"path": [ASSET]}}))
+        self.say(f"logs of the {len(done)} runs finished before the pass and the partition "
+                 f"stats unchanged: {same} ({len(after)} runs now)")
         if not same:
             raise RuntimeError("reads changed across compaction")
 
