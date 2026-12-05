@@ -156,7 +156,7 @@ def tailer(args):
         time.sleep(0.001)
     deadline = time.time() + TAIL_DEADLINE
     stop_at = None
-    last_new = 0.0  # when a read last returned an event above the cursor
+    last_new = 0.0  # when the last read that returned an event above the cursor started
     while time.time() < deadline:
         if stop_at is None and done.is_set():
             stop_at = time.time() + SETTLE + 3.0
@@ -168,13 +168,14 @@ def tailer(args):
             if not HIDE or (time.monotonic() > shown + SETTLE + 1.5
                             and last_new > shown + SETTLE + 1.5):
                 break
+        read_at = time.monotonic()  # the read lists at its start, however long it takes
         if scenario == "same_run":
             conn = log.get_records_for_run(run_id, EventLogCursor.from_storage_id(cursor).to_string())
             now = time.time()
             for rec in conn.records:
                 got.append((rec.storage_id, now, rec.storage_id <= cursor))
             if any(rec.storage_id > cursor for rec in conn.records):
-                last_new = time.monotonic()
+                last_new = read_at
             cursor = EventLogCursor.parse(conn.cursor).storage_id()
         else:
             out = log.get_logs_for_all_runs_by_log_id(after_cursor=cursor)
@@ -183,7 +184,7 @@ def tailer(args):
                 got.append((sid, now, sid <= cursor))
             if out:
                 if max(out) > cursor:
-                    last_new = time.monotonic()
+                    last_new = read_at
                 cursor = max(out)
         reads += 1
         time.sleep(POLL)
