@@ -28,6 +28,10 @@ A test that errors in setup counts as failed.
 | 2026-12-04 | late-segment fix, emulator, READ_MODE=flush | 40 / 8 / 5 | 102 / 24 / 24 |
 | 2026-12-04 | late-segment fix, real GCS bucket | 40 / 8 / 5 | 101 / 25 / 24 |
 | 2026-12-04 | late-segment fix, real GCS bucket, READ_MODE=flush | 40 / 8 / 5 | 102 / 24 / 24 |
+| 2026-12-04 | generation claims, emulator | 40 / 8 / 5 | 101 / 25 / 24 |
+| 2026-12-04 | generation claims, emulator, READ_MODE=flush | 40 / 8 / 5 | 102 / 24 / 24 |
+| 2026-12-04 | generation claims, real GCS bucket | 40 / 8 / 5 | 101 / 25 / 24 |
+| 2026-12-04 | generation claims, real GCS bucket, READ_MODE=flush | 40 / 8 / 5 | 102 / 24 / 24 |
 <!-- scores:end -->
 
 ## Emulator check (`experiments/precondition_probe.py`, formerly `emulator_probe.py`)
@@ -527,9 +531,9 @@ deletes it when it ends.
 segment. Ids sort by segment generation, then by line.
 
 - A segment holds at most 1,000 events; a longer flush is split into several segments.
-- Ids are not guaranteed unique: two segments that commit in the same microsecond get the same
-  generation and so the same ids (about 1 segment in 1,900 at 500 writes/s; see "Generation
-  collisions").
+- Ids are unique: two segments that commit in the same microsecond get the same generation (about
+  1 segment in 1,900 at 500 writes/s), and each generation is claimed by one of them; the other is
+  written again (see "Generation claims").
 - The id fits a signed 64-bit integer while the generation is below 9.22e15. GCS generations are
   today microsecond timestamps (about 1.8e15; the emulator does the same), which reach 9.22e15 in
   the year 2262.
@@ -1080,7 +1084,7 @@ listing of the prefix was compared against the writers' records.
   Writes from one process are serialised by the storage's flush lock, so a collision needs two
   processes (or two storage objects) writing at the same moment.
 
-**Proposal (not built): claim each generation with a create-only marker.** After a segment write
+**Proposal (built since: see "Generation claims" below): claim each generation with a create-only marker.** After a segment write
 returns generation `g`, the writer creates `gens/<g>` with `if_generation_match=0` and the segment
 name as its body. If that succeeds (all but about 1 in 1,900 at this rate) nothing else happens.
 If it fails with 412, another segment holds `g`: the writer writes the same body again under a new
@@ -1097,3 +1101,181 @@ not remove the collision: spending id bits on a hash of the name only makes it r
 room for about 5,100 values per generation, of which 1,000 are lines), and breaking ties by name
 at read time cannot give global ids, because a reader of one run never lists the other run's
 segment.
+
+## Generation claims (`event_log_v2.py`, `experiments/claimed_ids.py`)
+
+The proposal above, built, with one change to the reader rule (below). Real GCS numbers are the
+same bucket and client host as before (shared, load average 13 to 60 on 8 cores during these runs).
+
+### What was built
+
+- **Writer.** After a segment write returns generation `g`, the writer creates `gens/<g>` (19
+  zero-padded digits, so markers list in generation order) create-only, with the segment's key as
+  body and as metadata `dgs = {"seg": <key>}` (so a listing of markers names the owners without a
+  GET). On 412 the writer has lost: it writes the same body again under a new name, with metadata
+  `re` naming the segment it replaces, claims that, and only then deletes the loser. It loops until
+  a claim succeeds (at most 20 times). `flush()` returns only after that. A claim whose outcome is
+  unknown (5xx, timeout) is settled by reading the marker. If the write path fails, the segments it
+  wrote are deleted before the error is raised and the events go back to the buffer, as before.
+- **Readers.** A segment is used only when it owns its generation. In the order the reader tries:
+  (1) its owner is already known in this process (segments it wrote, or decided earlier; both
+  are final); (2) the listing covers every segment (global reads list all of `events/`), its
+  generation appears once in that listing, and it is at least the settle window old against the
+  server clock at the start of the listing; (3) one listing of the markers for the generation range
+  of the undecided segments: the marker names it (use it), names another segment (ignore it), or
+  does not exist. No marker and younger than 30 s (`CLAIM_DEADLINE_SECONDS`): pending, a writer is
+  between write and claim. Cursor reads then wait (polling every 0.1 s, up to 2 s) and list again,
+  and if it is still pending return only segments below it, so no cursor passes it; reads without a
+  cursor leave it out, as if not yet written (its `flush()` has not returned). No marker and older
+  than that: read as it is (its writer died between the write and the claim, or it predates
+  markers).
+- **Repair.** `repair_unclaimed(min_age_seconds=3600)` (not called automatically; compaction is to
+  call it): for every segment older than the age, claim it if it has no marker; if another segment
+  owns its generation, delete it when a listed segment replaces it (`re`), otherwise write it again
+  under a new name in the same run directory, claim that and delete it.
+- **Markers are not deleted.** One object of about 100 bytes per segment, `gens/` grows with the
+  event log (for the 500-event run of experiment C: 21 segments, 21 markers). Compaction, or a
+  lifecycle rule on `gens/`, will remove them, but only for generations `repair_unclaimed` has
+  already passed over: without its marker, a leftover losing segment would be read again.
+
+### Why the proposal's reader rule was not enough, and the argument for the one built
+
+The proposal said a segment whose generation is unique in the reader's listing needs no marker
+read. That holds only when the listing covers every segment that could share the generation. A
+run read lists one run directory; the rival segment of a cross-run collision (29 of the 63 pairs
+measured) is in another run's directory and invisible to it. If that rival claims first, the
+reader has handed out ids from a segment that then loses, is written again under new ids and
+deleted; if the loser's writer died, the run read keeps returning events whose ids belong to
+another run's events. So run reads (and reads of runless events, which filter a listing) always
+learn the owner from the marker listing; only complete listings use the uniqueness shortcut.
+
+Why the shortcut is safe for a complete listing: segments share a generation only when they
+committed at the same instant. The settle window already rests on the measurement that a segment
+is listable no later than `settle_seconds` (0.5 s; largest gap measured 203 ms) after its
+generation. A listing that starts at least that long after `g` (measured against the lower bound
+on the server clock) therefore holds every segment with generation `g`. If it holds one, no other
+exists or can appear (later commits get later generations), so the claim of `g` cannot be lost.
+This is the same assumption as the window itself, not a new one; with `settle_seconds: 0` the
+shortcut still uses 0.5 s.
+
+Why a reader never hands out an id from a segment that could still lose: it uses a segment only
+when (a) the marker names it (the claim is decided and markers are never rewritten), (b) the
+shortcut above shows no rival exists, or (c) no marker exists 30 s after the generation. Case (c)
+can be wrong only if two segments share the generation, neither writer has claimed within 30 s of
+its write and one of them later claims: two writers stalled between write and claim at once, on a
+collision that happens to about 1 segment in 1,900 at 500 writes/s. That is the one residual case;
+`repair_unclaimed` settles it afterwards, but a reader may already have handed out the ids.
+
+The settle window did not need to change: rule (a) waits for the claim itself rather than for
+time, and rule (b) uses the window that cursor reads already wait out.
+
+### Run ids and other generation-derived ids (item 7)
+
+- **Run storage ids** are the generation of the run's `by-id/<run_id>` pointer, so two runs created
+  in the same microsecond share one. The mechanism is the same (any two object names, any
+  directory: 29 of the 63 measured pairs were in different directories), so it is possible, at a
+  far lower rate since `add_run` is rare. Effect: the v2 listing path already sorted and paged by
+  `(storage_id, run_id)`, a total order, and Dagster's run cursors are run ids, so pagination
+  cannot skip a run. The inherited v1 path (used for `run_ids` filters with a cursor) and
+  `get_run_group` compared `storage_id` alone; both now break ties by run id. In the installed
+  Dagster 1.13.31, `RunRecord.storage_id` is not read outside the storages themselves (searched
+  `dagster` and `dagster_graphql`), so a shared run storage id has no other effect. Not claimed:
+  no consumer needs run storage ids unique.
+- **Latest-asset documents** (`assets/latest/<key>`) store event storage ids, which now come only
+  from claimed segments; the document's own generation is used only for its compare-and-swap.
+- **Event ids under `time` and `block` schemes** are written into each line, not taken from the
+  generation, so those schemes skip claims.
+- **Clock samples** take generations as server-time lower bounds; a shared generation is harmless.
+
+### Real GCS: 100,000 segments through the write path
+
+`experiments/claimed_ids.py`, 12 writer processes x 6 threads, each thread with its own
+`GCSEventLogStorageV2` writing one event per segment through `store_event` and `flush` (so every
+segment goes through the claim), 49,968 segments per scenario (99,936 in all; the per-thread split
+rounds down). While they wrote, 4 tail processes read by storage-id cursor: same_run, each tailed
+the run; different_runs, they shared the 12 runs (one thread per run) and one also tailed every
+run with `get_logs_for_all_runs_by_log_id`. Afterwards a fresh storage object read everything
+(`_all_events`) and each run (`get_records_for_run`), and every reader's output was checked against
+the messages the writers stored.
+
+| scenario | segments | segments/s | claims lost (each written again) | leftover losing segments | markers | flush ms p50 / p99 / max | requests per event |
+| --- | ---: | ---: | ---: | ---: | ---: | --- | ---: |
+| same_run | 49,968 | 168 | 10 | 0 | 49,968 | 332 / 911 / 14,096 | 2.0006 |
+| different_runs | 49,968 | 210 | 6 | 0 | 49,968 | 274 / 660 / 2,113 | 2.0004 |
+
+| scenario | reader | readers | events returned | ids shared by 2 events | events returned twice | never returned | id differs from the global read |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| same_run | global read, fresh storage | 1 | 49,968 | 0 | 0 | 0 | - |
+| same_run | run read, fresh storage | 1 | 49,968 | 0 | 0 | 0 | 0 |
+| same_run | run tail during the writes | 4 | 199,872 | 0 | 0 | 0 | 0 |
+| different_runs | global read, fresh storage | 1 | 49,968 | 0 | 0 | 0 | - |
+| different_runs | run read, fresh storage | 12 | 49,968 | 0 | 0 | 0 | 0 |
+| different_runs | run tail during the writes | 12 | 49,968 | 0 | 0 | 0 | 0 |
+| different_runs | global tail during the writes | 1 | 49,968 | 0 | 0 | 0 | 0 |
+
+The pilot of the cost table below (5,976 segments per scenario, same script) adds 11,952 claimed
+segments with 2 claims lost and the same zeros: 111,888 segments through the claim in all, 18 claims
+lost and rewritten, no duplicate id and no lost event in any reader. The same pilot with claims off
+gave duplicate ids to every reader and lost 2 events from the global tail.
+
+- **Collision rate.** 16 lost claims in 99,936 segments at 168 to 210 segments/s (about 1 in 6,200),
+  against about 1 in 1,900 at 450 to 510 writes/s in the bare-upload experiment: the rate falls with
+  the write rate, as expected. The host could not drive the write path faster (each segment is two
+  writes plus serialisation, on a loaded host).
+- **Every lost claim was resolved by the writer.** The listing afterwards had exactly one segment per
+  event and one marker per segment; no losing segment was left.
+- **No reader ever listed a losing segment** (`segments_ignored` stayed 0 for every reader): the
+  writers rewrote and deleted the losers within milliseconds, before a reader that had settled
+  past their generation looked. The ignore path is covered by `tests/test_claims.py` (an in-memory
+  bucket that hands out colliding generations): a loser rewritten by its writer, a crashed loser
+  ignored by run and global readers and then repaired, a loser already rewritten and only deleted
+  by the repair, a pending claim that holds a cursor back, an old unclaimed segment, and a run read
+  that must not trust a generation unique in its own listing.
+- The tails' 205,291 and 102,195 requests were mostly segment reads; marker listings were 15 and 72.
+
+### Cost
+
+Same script, same host and bucket, back to back, 5,976 one-event segments per scenario (12
+processes x 6 threads), claims off (`CLAIMS=0`: writers and readers as before this change) and on.
+The host was loaded (load average 13 to 60), so latencies are noisy; the request counts are exact.
+
+| claims | scenario | segments/s | flush ms p50 / p99 / max | requests per event (writes + deletes) | duplicate ids seen by readers | events a reader never returned |
+| --- | --- | ---: | --- | ---: | ---: | ---: |
+| off | same_run | 182 | 133 / 343 / 585 | 1.000 | 1 pair (every reader) | 0 |
+| off | different_runs | 164 | 152 / 457 / 919 | 1.000 | 1 to 2 pairs | 2 (the global tail: `get_logs_for_all_runs_by_log_id` returns a dict by id) |
+| on | same_run | 131 | 257 / 820 / 1,533 | 2.001 | 0 | 0 |
+| on | different_runs | 131 | 289 / 598 / 930 | 2.000 | 0 | 0 |
+
+- **Writes: one more request per segment**, the marker, plus a rewrite and a delete per lost claim
+  (2 lost in 5,976 here: 2.001). Requests per event are 1.0 to 2.0 at one event per segment and
+  about 0.054 to 0.096 for the 500-event run of experiment C (21 segments, 21 more requests).
+- **Flush latency roughly doubles** at one event per segment (median 133 to 152 ms without, 257
+  to 289 ms with): the claim is a second sequential write. The 100,000-segment run below, on a
+  host that was also swapping, had a median of 332 ms and a maximum of 14 s (swap stalls).
+- **Reads.** Readers in the writing process and global reads of segments older than the window
+  make no extra request. A run read in another process makes one marker listing per read that
+  sees segments it has not decided yet (1 page per 1,000 markers in the generation range). Above,
+  the 4 same_run tails made 13 marker listings for 23,904 events, the 12 different_runs run tails
+  66 for 5,976. A global read of segments younger than the window lists their markers
+  too.
+- **Smoke example**: requests per job 36 / 39 / 40 / 44 on the emulator (31 / 33 / 35 / 38 before)
+  and 38 / 43 / 42 / 46 on real GCS (30 / 34 / 34 / 37 before), one marker per segment; the read-back
+  through a fresh instance 50 and 55 requests (47 before), the run reads' marker listings.
+- **Bucket objects:** one marker per segment, about 100 bytes each.
+
+### Upstream suites and smoke
+
+| read mode | target | before | with claims | wall time |
+| --- | --- | --- | --- | ---: |
+| buffer | emulator | 40 / 8 / 5, 101 / 25 / 24 | 40 / 8 / 5, 101 / 25 / 24 | 202 s |
+| flush | emulator | 40 / 8 / 5, 102 / 24 / 24 | 40 / 8 / 5, 102 / 24 / 24 | 137 s |
+| buffer | real GCS | 40 / 8 / 5, 101 / 25 / 24 | 40 / 8 / 5, 101 / 25 / 24 | 731 s |
+| flush | real GCS | 40 / 8 / 5, 102 / 24 / 24 | 40 / 8 / 5, 102 / 24 / 24 | 713 s |
+
+"Before" is `develop` re-run on the emulator the same day. The failing test ids are the same as
+`develop`'s, name by name, in all four runs; no test changed outcome. Tests write and read in one
+process, where a reader knows its own segments' claims, so they make no marker reads. The wall
+times are 2 to 3 times the earlier ones because the real-GCS suites ran next to the 100,000-segment
+run on a host that was swapping. `tests/test_claims.py` (7 tests, in-memory bucket) passes in every
+run. The smoke example (`examples/two_assets/smoke.py`) passed on both targets: 4 runs SUCCESS with
+16 / 18 / 21 / 23 events, 2 processes per multiprocess run, no timestamp inversion, no claim lost.

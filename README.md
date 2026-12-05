@@ -37,11 +37,17 @@ Two layouts are selectable with `layout`:
   against the server's clock, which costs a tail about that much latency. A process also notices
   a segment that appears below a cursor it has passed, logs a warning and, for run tails, hands its
   events to the next tail (`late_segments: deliver`). A full re-read always sees every event.
-- **Storage ids are not always unique (v2, known, not fixed).** Two segments that commit in the
-  same microsecond get the same GCS generation and so the same storage ids: 63 of 120,000 segments
-  written by 48 concurrent writers (about 500 writes per second), fewer at lower rates. Within one
-  run that means two events with one id, and a cursor at that id skips the second. A fix is
-  proposed in `RESULTS.md`, "Generation collisions".
+- **Storage ids are unique (v2): every segment claims its generation.** Two segments that commit
+  in the same microsecond get the same GCS generation (63 of 120,000 segments written by 48
+  concurrent writers, about 500 writes per second). After each segment write the writer creates
+  a create-only marker `gens/<generation>` naming the segment; a writer that loses that race
+  writes the same events again under a new name and deletes the losing segment before `flush()`
+  returns. Readers use a segment only when its marker names it, or when a listing of every
+  segment shows its generation once and the settle window has passed. This costs one more write
+  per segment and one marker listing per read of a run that has new segments from other
+  processes; see `RESULTS.md`, "Generation claims". A writer killed between losing a claim and
+  rewriting leaves a segment that readers ignore until `repair_unclaimed()` (not run
+  automatically) writes it again. Markers are never deleted by the backend yet.
 - **Buffered events (v2).** Each process buffers events and writes them every `flush_events`
   events or `flush_seconds` seconds (50 and 2 s by default). Run status changes, step terminal
   events (success, failure, skip, retry) and asset materializations, observations and failed
@@ -101,6 +107,7 @@ assets/latest/<asset key>                    latest materialization/observation/
 assets/wipes/<asset key>                     asset wipe tombstones
 snapshots/<snapshot_id>                      job and execution plan snapshots, content-addressed
 kv/<key>                                     daemon cursor key-value pairs
+gens/<generation>                            claim marker: names the segment that owns the generation
 ```
 
 `YYYY/MM/DD` is the UTC date the run was added; a run that runs past midnight keeps its events
@@ -126,7 +133,7 @@ Everything runs against one of two targets, picked by environment variable:
 | target | set | notes |
 | --- | --- | --- |
 | fake-gcs-server emulator | `STORAGE_EMULATOR_HOST=http://127.0.0.1:4443` | default for `pytest`, which starts one in Docker if neither variable is set |
-| a real GCS bucket | `DAGSTER_GCS_TEST_BUCKET=<bucket>` (and `STORAGE_EMULATOR_HOST` unset) | Application Default Credentials; each run writes under its own key prefix (`t/`, `bench/`, `stress/`, `smoke/`, `probe/` plus a timestamp and a random suffix) and deletes it when done. The bucket itself is never created, changed or deleted |
+| a real GCS bucket | `DAGSTER_GCS_TEST_BUCKET=<bucket>` (and `STORAGE_EMULATOR_HOST` unset) | Application Default Credentials; each run writes under its own key prefix (`t/`, `bench/`, `stress/`, `smoke/`, `probe/` plus a timestamp and a random suffix, all under `$DAGSTER_GCS_TEST_ROOT/` when that is set, so that several people can share a bucket) and deletes it when done. The bucket itself is never created, changed or deleted |
 
 ```bash
 uv sync
@@ -149,6 +156,7 @@ uv run python experiments/bench_runs.py          # experiment 2: get_runs cost a
 uv run python experiments/stress_event_ids.py    # experiment 3: event id schemes under concurrency (v1)
 uv run python experiments/generation_order.py    # v2 A: segment generations as an event cursor
 uv run python experiments/cursor_tail.py         # late segments: cursor tails while writers run
+uv run python experiments/claimed_ids.py         # generation claims: unique ids under concurrent writers
 uv run python experiments/bench_v2.py            # v2 B and C: read and write costs, v1 against v2
 uv run python experiments/crash_test.py          # v2 D: kill -9 and SIGTERM mid-run
 uv run python examples/two_assets/smoke.py       # v2 F: end-to-end materialization, both executors
