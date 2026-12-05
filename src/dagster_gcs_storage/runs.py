@@ -407,15 +407,18 @@ class GCSRunStorage(RunStorage):
         if cursor:
             anchor = next(iter(self._all_rows([cursor])), None)
             if anchor is not None:
+                # (storage_id, run_id): layout v2 run storage ids are pointer generations, which
+                # two runs can share; the run id breaks the tie, as in GCSRunStorageV2._select.
+                a = (anchor.storage_id, anchor.run_id)
                 if ascending:
-                    rows = [r for r in rows if r.storage_id > anchor.storage_id]
+                    rows = [r for r in rows if (r.storage_id, r.run_id) > a]
                 else:
-                    rows = [r for r in rows if r.storage_id < anchor.storage_id]
+                    rows = [r for r in rows if (r.storage_id, r.run_id) < a]
         attr = "storage_id" if order_by in (None, "id") else order_by
 
         def sort_key(r: _RunRow):
             v = getattr(r, attr, r.storage_id)
-            return (v is not None, v if v is not None else 0, r.storage_id)
+            return (v is not None, v if v is not None else 0, r.storage_id, r.run_id)
 
         rows.sort(key=sort_key, reverse=not ascending)
         if bucket_by is not None:
@@ -460,7 +463,7 @@ class GCSRunStorage(RunStorage):
             )
         group = [
             r.run
-            for r in sorted(self._all_rows(), key=lambda r: r.storage_id)
+            for r in sorted(self._all_rows(), key=lambda r: (r.storage_id, r.run_id))
             if r.tags.get(ROOT_RUN_ID_TAG) == root_run_id
         ]
         return root_run_id, [root[0].run, *group]
