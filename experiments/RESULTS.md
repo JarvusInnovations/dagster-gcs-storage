@@ -45,6 +45,10 @@ storage (empty cells before that).
 | 2026-12-05 | schedule storage, emulator, READ_MODE=flush | 52 / 1 / 0 | 102 / 24 / 24 | 37 / 0 / 0 |
 | 2026-12-05 | schedule storage, real GCS bucket | 52 / 1 / 0 | 101 / 25 / 24 | 37 / 0 / 0 |
 | 2026-12-05 | schedule storage, real GCS bucket, READ_MODE=flush | 52 / 1 / 0 | 102 / 24 / 24 | 37 / 0 / 0 |
+| 2026-12-05 | asset check reads (PR 3), emulator | 52 / 1 / 0 | 109 / 17 / 24 | 37 / 0 / 0 |
+| 2026-12-05 | asset check reads, emulator, READ_MODE=flush | 52 / 1 / 0 | 110 / 16 / 24 | 37 / 0 / 0 |
+| 2026-12-05 | asset check reads, real GCS bucket | 52 / 1 / 0 | 109 / 17 / 24 | 37 / 0 / 0 |
+| 2026-12-05 | asset check reads, real GCS bucket, READ_MODE=flush | 52 / 1 / 0 | 110 / 16 / 24 | 37 / 0 / 0 |
 <!-- scores:end -->
 
 ## Emulator check (`experiments/precondition_probe.py`, formerly `emulator_probe.py`)
@@ -1599,3 +1603,51 @@ unchanged with the same failing tests; schedule storage 37 / 0 / 0 everywhere (n
 `TestScheduleStorage` suite ships in the dagster wheel
 (`dagster/_utils/test/schedule_storage.py`); it is vendored as `tests/upstream/schedule_storage.py`
 from the 1.13.31 tag like the other two and runs against `instance.schedule_storage`.
+
+### Asset check reads (`asset_checks.py`)
+
+Runs that emit check events already stored them; what was missing were the reads.
+`get_latest_asset_check_execution_by_key`, `get_asset_check_execution_history`,
+`get_asset_check_summary_records` and `get_asset_check_partition_info` now replay the SQL
+storages' `asset_check_executions` rules over the stored events: a planned event opens a row per
+partition (one row when unpartitioned), the evaluation for the same check, run and partition
+completes it, and an evaluation with no planned event opens and completes its own row. Events
+from before the asset's last wipe are dropped (the SQL storages delete the rows). A row's id is
+the storage id of the event that opened it. `SUPPORTS_ASSET_CHECKS` is True and
+`supports_asset_checks` is no longer overridden, so GraphQL stops answering
+`AssetCheckNeedsMigrationError`.
+
+No objects are added. Cost: two event queries (planned events, evaluation events), each listing
+the event segments (layout v2 reads only segments it has not cached), plus one list of the wipe
+tombstones, whatever the number of checks asked for.
+
+Daemon demo, `checks` phase: an asset with two checks (`is_positive` passes, `is_small` fails),
+materialized by a run launched with GraphQL `launchRun` through the queue. Webserver bucket
+requests per query:
+
+| target | `assetChecksOrError` first / again | `assetCheckExecutions` (each check) | answers |
+| --- | --- | --- | --- |
+| emulator | 12 / 4 requests (302 / 92 ms) | 3 requests | both checks, SUCCEEDED and FAILED, with the run id and evaluation |
+| real GCS | 13 / 4 requests (538 / 189 ms) | 3 requests | the same |
+
+Before this change the same query answered `AssetCheckNeedsMigrationError`.
+
+Upstream event log suite: 101 / 25 / 24 to 109 / 17 / 24 (buffer) and 102 / 24 / 24 to
+110 / 16 / 24 (flush), emulator and real GCS alike. Failed to passed, in both modes:
+`test_asset_checks`, `test_asset_check_summary_record`, `test_asset_check_evaluation_without_planned_event`,
+`test_asset_check_partitioned_multiple_runs_same_partition`,
+`test_asset_check_partitioned_with_target_materialization`,
+`test_get_latest_asset_check_execution_by_key_partitioned_lifecycle[static]` and `[time_window]`,
+`test_yield_asset_check_evaluation_from_op`. The first buffer-mode run passed only four of these:
+the planned and evaluation queries are two reads, and a timed flush between them could leave a
+planned event with its provisional id and the evaluation with its stored id, so the evaluation was
+replayed first. The replay now maps provisional ids to the ids they were stored under before
+ordering. Run and schedule storage suites unchanged (52 / 1 / 0, 37 / 0 / 0).
+
+Still not supported: the duplicate-planned-event check that SQL does at write time
+(`test_duplicate_asset_check_planned_events` expects `store_event` to raise; that would put a
+read into the event write path) and the `[dynamic]` variants, which need dynamic partitions.
+`test_asset_check_partitioned_planned_and_evaluation[static]` and `[time_window]` pass every
+assertion up to `get_asset_check_partition_info(after_storage_id=99999999999999)`, which assumes
+small dense storage ids (this backend's ids are about 1.8e18), the same assumption as the three
+id tests in "Upstream suite scores by scheme"; the rest of each test does not run.
