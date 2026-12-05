@@ -8,6 +8,11 @@ Phases (default: all of them, in this order):
 - ``backfill``: launch a partition backfill over all 21 keys of a multi-partitioned asset with
   GraphQL ``launchPartitionBackfill``, as the UI does, and wait for the daemon (BackfillDaemon,
   then the QueuedRunCoordinator's dequeuer) to carry it to a terminal status.
+- ``schedule``: measure the daemon's idle request rate; start a sensor that ticks every 30 s and
+  always skips (``startSensor``) and measure again; then start a schedule on the shortest
+  cron, every minute (``startSchedule``), and wait for it to fire twice and its runs to succeed;
+  read the ticks back (``schedulesOrError``, ``scheduleOrError``, ``sensorOrError``, one tick by
+  id) and count the tick objects in the bucket.
 
 Every phase ends with the daemon health the UI shows. Instance: examples/daemon_demo
 (dagster.yaml.template rendered into a temporary DAGSTER_HOME, QueuedRunCoordinator, in-process
@@ -38,7 +43,7 @@ from dagster_gcs_storage.testing import bucket_for, delete_prefix, session_prefi
 ROOT = Path(__file__).resolve().parent.parent
 DEMO = ROOT / "examples" / "daemon_demo"
 ASSET = "grid_asset"
-PHASES = ["backfill"]
+PHASES = ["backfill", "schedule"]
 STUB_RE = re.compile(r"(GCS\w+Storage\w*)\.(\w+): ([^\n\"]+)")
 
 
@@ -229,6 +234,130 @@ class Demo:
             f"bucket requests from launch to {status} ({elapsed:.0f} s): {len(rows)} "
             f"({self.by_role(rows)})"
         )
+
+    def repo(self) -> tuple[str, str]:
+        d = self.gql(
+            """{ repositoriesOrError { ... on RepositoryConnection { nodes { name
+                 location { name } } } } }"""
+        )["repositoriesOrError"]["nodes"][0]
+        return d["name"], d["location"]["name"]
+
+    def daemon_requests(self, since: int) -> list[list[str]]:
+        return [r for r in self.requests()[since:] if r[1] == "daemon"]
+
+    def window(self, seconds: float) -> tuple[int, int]:
+        """(daemon requests, of which writes) over the next ``seconds``; logs them by kind."""
+        start = len(self.requests())
+        time.sleep(seconds)
+        rows = self.daemon_requests(start)
+        kinds = collections.Counter(r[3] for r in rows)
+        self.say(f"  daemon requests by kind over {seconds:.0f} s: {dict(sorted(kinds.items()))}")
+        return len(rows), kinds["upload"]
+
+    def ticks(self, kind: str, sel: dict) -> list[dict]:
+        if kind == "sensor":
+            q = """query($s: SensorSelector!) { sensorOrError(sensorSelector: $s) { __typename
+                     ... on Sensor { sensorState { status ticks(limit: 50) { id tickId status
+                       timestamp runIds } } } ... on PythonError { message } } }"""
+            d = self.gql(q, {"s": sel})["sensorOrError"]
+        else:
+            q = """query($s: ScheduleSelector!) { scheduleOrError(scheduleSelector: $s) {
+                     __typename ... on Schedule { scheduleState { status ticks(limit: 50) { id
+                       tickId status timestamp runIds } } } ... on PythonError { message } } }"""
+            d = self.gql(q, {"s": sel})["scheduleOrError"]
+        if "message" in d:
+            raise RuntimeError(f"{kind}OrError: {d['message'][:500]}")
+        state = d.get("sensorState") or d.get("scheduleState")
+        return state["ticks"]
+
+    def phase_schedule(self) -> None:
+        self.say("\n## schedule and sensor")
+        repo, loc = self.repo()
+        listed = self.gql(
+            """query($r: RepositorySelector!) { schedulesOrError(repositorySelector: $r) {
+                 __typename ... on Schedules { results { name scheduleState { status } } }
+                 ... on PythonError { message } } }""",
+            {"r": {"repositoryName": repo, "repositoryLocationName": loc}},
+        )["schedulesOrError"]
+        self.say(f"schedulesOrError: {listed.get('results') or listed}")
+        idle_s = float(os.environ.get("DEMO_IDLE_SECONDS", "120"))
+        n, w = self.window(idle_s)
+        self.say(
+            f"daemon idle (no schedule or sensor running): {n} requests ({w} writes) in "
+            f"{idle_s:.0f} s = {n / idle_s * 60:.1f} per minute"
+        )
+        sensor = {"repositoryName": repo, "repositoryLocationName": loc, "sensorName": "every_30s"}
+        res = self.gql(
+            """mutation($s: SensorSelector!) { startSensor(sensorSelector: $s) { __typename
+                 ... on Sensor { sensorState { status } } ... on PythonError { message } } }""",
+            {"s": sensor},
+        )["startSensor"]
+        self.say(f"startSensor -> {res.get('sensorState') or res}")
+        sensor_s = float(os.environ.get("DEMO_SENSOR_SECONDS", "300"))
+        before = len(self.ticks("sensor", sensor))
+        n2, w2 = self.window(sensor_s)
+        ticks = self.ticks("sensor", sensor)
+        new = len(ticks) - before
+        extra = n2 / sensor_s - n / idle_s
+        extra_w = w2 / sensor_s - w / idle_s
+        self.say(
+            f"sensor every_30s: {new} ticks in {sensor_s:.0f} s "
+            f"({collections.Counter(t['status'] for t in ticks)}); daemon {n2} requests "
+            f"({w2} writes); above idle: {extra * sensor_s / max(new, 1):.1f} requests and "
+            f"{extra_w * sensor_s / max(new, 1):.1f} writes per tick"
+        )
+        if ticks:
+            one = self.gql(
+                """query($i: InstigationSelector!, $t: ID!) { instigationStateOrError(
+                     instigationSelector: $i) { __typename ... on InstigationState {
+                     tick(tickId: $t) { tickId status } } ... on PythonError { message } } }""",
+                {"i": {"repositoryName": repo, "repositoryLocationName": loc,
+                       "name": "every_30s"}, "t": ticks[0]["tickId"]},
+            )["instigationStateOrError"]
+            self.say(f"tick by id {ticks[0]['tickId']}: {one.get('tick') or one}")
+        sched = {"repositoryName": repo, "repositoryLocationName": loc,
+                 "scheduleName": "every_minute"}
+        res = self.gql(
+            """mutation($s: ScheduleSelector!) { startSchedule(scheduleSelector: $s) {
+                 __typename ... on ScheduleStateResult { scheduleState { status } }
+                 ... on PythonError { message } } }""",
+            {"s": sched},
+        )["startSchedule"]
+        self.say(f"startSchedule -> {res.get('scheduleState') or res}")
+        t0 = time.time()
+        deadline = t0 + float(os.environ.get("DEMO_SCHEDULE_TIMEOUT", "240"))
+        done: list[dict] = []
+        while time.time() < deadline:
+            ticks = self.ticks("schedule", sched)
+            done = [t for t in ticks if t["status"] == "SUCCESS"]
+            if len(done) >= 2:
+                break
+            time.sleep(5)
+        self.say(
+            f"schedule every_minute: {len(done)} SUCCESS ticks after {time.time() - t0:.0f} s; "
+            f"ticks {[(t['status'], len(t['runIds'])) for t in ticks]}"
+        )
+        run_ids = [r for t in done for r in t["runIds"]]
+        deadline = time.time() + 120
+        statuses: dict = {}
+        while run_ids and time.time() < deadline:
+            runs = self.gql(
+                """query($f: RunsFilter) { runsOrError(filter: $f) { ... on Runs { results {
+                     runId status } } } }""",
+                {"f": {"runIds": run_ids}},
+            )["runsOrError"]["results"]
+            statuses = dict(collections.Counter(r["status"] for r in runs))
+            if statuses.get("SUCCESS", 0) == len(run_ids):
+                break
+            time.sleep(3)
+        self.say(f"schedule runs: {len(run_ids)} {statuses}")
+        from dagster_gcs_storage.bucket import GCSBucketStore
+
+        store = GCSBucketStore(self.bucket, f"{self.prefix}/dagster")
+        objs = collections.Counter(
+            "/".join(o.key.split("/")[:2]) for o in store.list("schedules/")
+        )
+        self.say(f"schedule storage objects: {dict(objs)}")
 
     def health(self) -> None:
         d = self.gql(

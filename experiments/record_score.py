@@ -12,7 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 RESULTS = ROOT / "experiments" / "RESULTS.md"
 END = "<!-- scores:end -->"
-SUITES = ["TestGCSRunStorage", "TestGCSEventLogStorage"]
+SUITES = ["TestGCSRunStorage", "TestGCSEventLogStorage", "TestGCSScheduleStorage"]
 
 
 def main() -> None:
