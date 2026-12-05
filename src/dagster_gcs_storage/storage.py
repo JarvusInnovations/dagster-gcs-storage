@@ -36,13 +36,14 @@ from dagster_gcs_storage.event_log_v2 import (
 )
 from dagster_gcs_storage.runs import GCSRunStorage
 from dagster_gcs_storage.runs_v2 import GCSRunStorageV2, RunLocator
+from dagster_gcs_storage.schedules import GCSScheduleStorage
 
 if TYPE_CHECKING:
     from dagster._core.instance import DagsterInstance
 
 
 class GCSDagsterStorage(DagsterStorage, ConfigurableClass):
-    """Run + event log storage kept entirely in one GCS bucket. No schedule storage."""
+    """Run, event log and schedule storage kept entirely in one GCS bucket."""
 
     def __init__(
         self,
@@ -86,6 +87,7 @@ class GCSDagsterStorage(DagsterStorage, ConfigurableClass):
             )
         else:
             raise ValueError(f"unknown layout {layout!r}")
+        self._schedule_storage = GCSScheduleStorage(self.store)
         super().__init__()
 
     @property
@@ -122,6 +124,8 @@ class GCSDagsterStorage(DagsterStorage, ConfigurableClass):
             self._run_storage.register_instance(instance)
         if not self._event_log_storage.has_instance:
             self._event_log_storage.register_instance(instance)
+        if not self._schedule_storage.has_instance:
+            self._schedule_storage.register_instance(instance)
 
     @property
     def run_storage(self) -> GCSRunStorage:
@@ -132,11 +136,10 @@ class GCSDagsterStorage(DagsterStorage, ConfigurableClass):
         return self._event_log_storage
 
     @property
-    def schedule_storage(self):  # type: ignore[override]
-        # The instance accepts schedule_storage=None (instance/instance.py, opt_inst_param).
-        # Schedules, sensors and the daemon are out of scope for this backend.
-        return None
+    def schedule_storage(self) -> GCSScheduleStorage:
+        return self._schedule_storage
 
     def dispose(self) -> None:
         self._event_log_storage.dispose()  # flushes buffered events first
         self._run_storage.dispose()
+        self._schedule_storage.dispose()
