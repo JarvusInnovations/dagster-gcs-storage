@@ -1,0 +1,21 @@
+# Rendered into $DAGSTER_HOME/dagster.yaml by experiments/daemon_demo.py.
+storage:
+  custom:
+    module: dagster_gcs_storage
+    class: GCSDagsterStorage
+    config:
+      bucket: {bucket}
+      prefix: {prefix}
+
+run_coordinator:
+  module: dagster._core.run_coordinator
+  class: QueuedRunCoordinator
+  config:
+    max_concurrent_runs: 4
+
+compute_logs:
+  module: dagster._core.storage.noop_compute_log_manager
+  class: NoOpComputeLogManager
+
+telemetry:
+  enabled: false
