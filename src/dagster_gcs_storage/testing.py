@@ -60,10 +60,17 @@ def client():
     return storage.Client()
 
 
+#: optional key prefix put in front of every session prefix, so that several people or agents
+#: can run the suites and experiments against one bucket at once without sharing a prefix
+ROOT_PREFIX_ENV = "DAGSTER_GCS_TEST_ROOT"
+
+
 def session_prefix(kind: str) -> str:
-    """A key prefix unique to this run, e.g. ``bench/20261204T151000-3fa2c1``."""
+    """A key prefix unique to this run, e.g. ``bench/20261204T151000-3fa2c1`` (under
+    ``$DAGSTER_GCS_TEST_ROOT/`` when that is set)."""
     ts = datetime.datetime.now(datetime.UTC).strftime("%Y%m%dT%H%M%S")
-    return f"{kind}/{ts}-{uuid.uuid4().hex[:6]}"
+    root = os.environ.get(ROOT_PREFIX_ENV, "").strip("/")
+    return f"{root + '/' if root else ''}{kind}/{ts}-{uuid.uuid4().hex[:6]}"
 
 
 def delete_prefix(bucket: str, prefix: str) -> int:
