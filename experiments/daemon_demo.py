@@ -13,6 +13,9 @@ Phases (default: all of them, in this order):
   cron, every minute (``startSchedule``), and wait for it to fire twice and its runs to succeed;
   read the ticks back (``schedulesOrError``, ``scheduleOrError``, ``sensorOrError``, one tick by
   id) and count the tick objects in the bucket.
+- ``checks``: launch a job for an asset with two checks (one passes, one fails) with GraphQL
+  ``launchRun``, wait for the run, then read the checks back with ``assetChecksOrError`` and
+  ``assetCheckExecutions``, counting the webserver's bucket requests for each query.
 
 Every phase ends with the daemon health the UI shows. Instance: examples/daemon_demo
 (dagster.yaml.template rendered into a temporary DAGSTER_HOME, QueuedRunCoordinator, in-process
@@ -43,7 +46,7 @@ from dagster_gcs_storage.testing import bucket_for, delete_prefix, session_prefi
 ROOT = Path(__file__).resolve().parent.parent
 DEMO = ROOT / "examples" / "daemon_demo"
 ASSET = "grid_asset"
-PHASES = ["backfill", "schedule"]
+PHASES = ["backfill", "schedule", "checks"]
 STUB_RE = re.compile(r"(GCS\w+Storage\w*)\.(\w+): ([^\n\"]+)")
 
 
@@ -358,6 +361,64 @@ class Demo:
             "/".join(o.key.split("/")[:2]) for o in store.list("schedules/")
         )
         self.say(f"schedule storage objects: {dict(objs)}")
+
+    def timed(self, query: str, variables: dict | None = None) -> tuple[dict, int, float]:
+        """(data, webserver bucket requests, ms) for one query."""
+        start = len(self.requests())
+        t = time.perf_counter()
+        data = self.gql(query, variables)
+        ms = (time.perf_counter() - t) * 1000
+        time.sleep(0.2)
+        n = sum(1 for r in self.requests()[start:] if r[1] == "webserver")
+        return data, n, ms
+
+    def phase_checks(self) -> None:
+        self.say("\n## asset checks")
+        repo, loc = self.repo()
+        res = self.gql(
+            """mutation($p: ExecutionParams!) { launchRun(executionParams: $p) { __typename
+                 ... on LaunchRunSuccess { run { runId } } ... on PythonError { message }
+                 ... on InvalidSubsetError { message } ... on RunConfigValidationInvalid {
+                 errors { message } } } }""",
+            {"p": {"selector": {"repositoryName": repo, "repositoryLocationName": loc,
+                                "jobName": "checked_job"}}},
+        )["launchRun"]
+        if res["__typename"] != "LaunchRunSuccess":
+            self.say(f"launchRun FAILED: {json.dumps(res)[:1500]}")
+            return
+        run_id = res["run"]["runId"]
+        deadline = time.time() + 300
+        status = None
+        while time.time() < deadline:
+            status = self.gql(
+                """query($r: ID!) { runOrError(runId: $r) { ... on Run { status } } }""",
+                {"r": run_id},
+            )["runOrError"]["status"]
+            if status in ("SUCCESS", "FAILURE", "CANCELED"):
+                break
+            time.sleep(2)
+        self.say(f"launchRun checked_job -> {run_id[:8]} {status}")
+        key = {"path": ["checked_asset"]}
+        q_checks = """query($k: AssetKeyInput!) { assetNodeOrError(assetKey: $k) {
+             ... on AssetNode { assetChecksOrError { __typename
+               ... on AssetChecks { checks { name executionForLatestMaterialization {
+                 runId status evaluation { success } } } }
+               ... on AssetCheckNeedsMigrationError { message }
+               ... on AssetCheckNeedsUserCodeUpgrade { message } } } } }"""
+        for attempt in ("first", "second"):
+            d, n, ms = self.timed(q_checks, {"k": key})
+            checks = d["assetNodeOrError"]["assetChecksOrError"]
+            self.say(f"assetChecksOrError ({attempt}: {n} requests, {ms:.0f} ms): "
+                     f"{json.dumps(checks)[:600]}")
+        for name in ("is_positive", "is_small"):
+            d, n, ms = self.timed(
+                """query($k: AssetKeyInput!, $c: String!) { assetCheckExecutions(assetKey: $k,
+                     checkName: $c, limit: 10) { id runId status partition
+                     evaluation { success } } }""",
+                {"k": key, "c": name},
+            )
+            self.say(f"assetCheckExecutions {name} ({n} requests, {ms:.0f} ms): "
+                     f"{json.dumps(d['assetCheckExecutions'])[:400]}")
 
     def health(self) -> None:
         d = self.gql(
