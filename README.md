@@ -29,10 +29,14 @@ Two layouts are selectable with `layout`:
 - **Single writer per run.** Concurrent writers to one run are not a supported model, and the
   backend does not bring in SQL or block storage to support them. Dagster's multiprocess
   executor does write events for one run from several processes; with v2 each process writes its
-  own segments and ids follow segment commit order, but on real GCS a segment written at the same
-  moment as another can become visible a little later with a lower id, so a log tail by storage-id
-  cursor can rarely skip it (1 of 600 concurrent segments in one run; see `RESULTS.md`, layout v2,
-  experiment A). A full re-read always sees every event.
+  own segments and ids follow segment commit order. On real GCS a segment's generation is taken
+  about 15 ms before its write completes, so a segment still being written can carry a lower id
+  than one a reader has already listed (26 of 21,120 concurrent segments were seen that way; see
+  `RESULTS.md`, "Late segments"). Cursor reads therefore wait out a **settle window**
+  (`settle_seconds`, 0.5 s by default): they never return or pass a segment younger than that
+  against the server's clock, which costs a tail about that much latency. A process also notices
+  a segment that appears below a cursor it has passed, logs a warning and, for run tails, hands its
+  events to the next tail (`late_segments: deliver`). A full re-read always sees every event.
 - **Buffered events (v2).** Each process buffers events and writes them every `flush_events`
   events or `flush_seconds` seconds (50 and 2 s by default). Run status changes, step terminal
   events (success, failure, skip, retry) and asset materializations, observations and failed
@@ -67,6 +71,8 @@ storage:
       flush_events: 50       # v2: write the event buffer at this many events ...
       flush_seconds: 2.0     # ... or when its oldest event is this old
       read_mode: buffer      # v2: buffer | flush (see "Supported model")
+      settle_seconds: 0.5    # v2: cursor reads skip segments younger than this (0: off)
+      late_segments: deliver # v2: deliver | log, for segments seen below a passed cursor
 ```
 
 The bucket is reached with Application Default Credentials. When `STORAGE_EMULATOR_HOST` is set,
@@ -137,6 +143,7 @@ uv run python experiments/precondition_probe.py  # preconditions, contention and
 uv run python experiments/bench_runs.py          # experiment 2: get_runs cost at 10/100/1000 runs (v1)
 uv run python experiments/stress_event_ids.py    # experiment 3: event id schemes under concurrency (v1)
 uv run python experiments/generation_order.py    # v2 A: segment generations as an event cursor
+uv run python experiments/cursor_tail.py         # late segments: cursor tails while writers run
 uv run python experiments/bench_v2.py            # v2 B and C: read and write costs, v1 against v2
 uv run python experiments/crash_test.py          # v2 D: kill -9 and SIGTERM mid-run
 uv run python examples/two_assets/smoke.py       # v2 F: end-to-end materialization, both executors

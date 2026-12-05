@@ -24,6 +24,10 @@ A test that errors in setup counts as failed.
 | 2026-12-04 | layout v1 re-run on the v2 branch | 40 / 8 / 5 | 102 / 24 / 24 |
 | 2026-12-04 | real GCS bucket, layout v2 (default) | 40 / 8 / 5 | 101 / 25 / 24 |
 | 2026-12-04 | real GCS bucket, layout v2, READ_MODE=flush | 40 / 8 / 5 | 102 / 24 / 24 |
+| 2026-12-04 | late-segment fix (settle 0.5 s), emulator | 40 / 8 / 5 | 101 / 25 / 24 |
+| 2026-12-04 | late-segment fix, emulator, READ_MODE=flush | 40 / 8 / 5 | 102 / 24 / 24 |
+| 2026-12-04 | late-segment fix, real GCS bucket | 40 / 8 / 5 | 101 / 25 / 24 |
+| 2026-12-04 | late-segment fix, real GCS bucket, READ_MODE=flush | 40 / 8 / 5 | 102 / 24 / 24 |
 <!-- scores:end -->
 
 ## Emulator check (`experiments/precondition_probe.py`, formerly `emulator_probe.py`)
@@ -597,9 +601,8 @@ What this shows:
 Consequence for the design: a run's storage-id cursor is exact when one process writes the run
 (its segments commit one after another), and any reader that re-reads instead of tailing sees
 everything; a tail across concurrent writers can skip a segment that
-committed within milliseconds of another. Not fixed here; a reader-side settle window (do not move
-a tail cursor past generations younger than a few hundred milliseconds, or re-list a short window
-below the cursor and drop ids already returned) would close it at the cost of that much delay.
+committed within milliseconds of another. Fixed with a settle window and a detector: see "Late
+segments" below, which also replaces this table with 21,120 segments read by separate processes.
 
 ### B. Read costs (`experiments/bench_v2.py`)
 
@@ -837,8 +840,8 @@ Paths are in the installed `dagster` 1.13.31 package.
 | `_core/execution/plan/execute_step.py:706`-`711`, `:739`; `_core/execution/context/data_version_cache.py:105`, `:146` | inside a step, the storage id of a materialization stored moments earlier is read back (through `get_asset_records`) and written into the next asset's `dagster/input_event_pointer/...` tag | materializations and observations flush immediately, so the id read back is real; a buffered event's provisional id would have been persisted into tags |
 | `_core/execution/plan/plan.py:1229` (`should_skip_step`, used when steps run without a run-level process) | a step sees the upstream step's `STEP_OUTPUT` events, written by another process | the upstream step's terminal event flushes immediately and takes its outputs along, and each step worker flushes on `dispose()` (`_core/executor/multiprocess.py:78`, `with DagsterInstance.from_ref(...)`) |
 | `_core/instance/methods/event_methods.py:296`-`299` | after storing a run status event, `handle_run_event` and `get_run_by_id` read the run back | run storage, unbuffered; status events also flush immediately |
-| `_core/executor/step_delegating/step_delegating_executor.py:93` | the run worker tails its own run with a storage-id cursor while step workers write | provisional cursors are mapped to real ids after a flush; with concurrent writers a tail can still skip a late segment (experiment A) |
-| `_core/definitions/declarative_automation/automation_condition_evaluator.py:57`, `_core/execution/asset_backfill.py:1488` | `get_maximum_record_id()` is a high-water mark | same caveat as the tail (no daemon here) |
+| `_core/executor/step_delegating/step_delegating_executor.py:93` | the run worker tails its own run with a storage-id cursor while step workers write | provisional cursors are mapped to real ids after a flush; cursor reads wait out a settle window so a late segment is not skipped (see "Late segments") |
+| `_core/definitions/declarative_automation/automation_condition_evaluator.py:57`, `_core/execution/asset_backfill.py:1488` | `get_maximum_record_id()` is a high-water mark | returns the highest settled id (see "Late segments") |
 | `_core/event_api.py` `EventLogCursor` (used by `get_records_for_run` and `watch`) | ids increase in commit order | true for generation ids within the precision of experiment A; not for buffered events, which get their id only at flush |
 
 ### Design decisions
@@ -871,3 +874,169 @@ Paths are in the installed `dagster` 1.13.31 package.
 - **SIGTERM hook only when the process has none**: never overrides Dagster's or the
   application's handler.
 - **Compaction (item 5) not done.**
+
+## Late segments
+
+Experiment A found a segment that became listable after a higher-generation segment of the same
+run had already been listed, so a tail by storage-id cursor would have skipped it. This section
+measures why and how late, adds a settle window and a detector, and checks both end to end. All
+numbers are real GCS (same bucket region and client as above, shared host, load average 5 to 10
+on 8 cores), FLUSH is events per segment.
+
+### Measurement (`experiments/generation_order.py`, reworked)
+
+8 writer processes and 3 separate reader processes, all spawned once and reused. Each batch is a
+fresh run (or 8 runs) under a fresh prefix; each writer commits 60 segments while the readers list
+the batch's events prefix back to back and record when each listing started and ended and what it
+held. 11 batches per case: 5,280 segments per case, 21,120 in all. Per segment the script records
+the generation, the writer's clock just before the upload and just after it returned, the Date
+header of the write's response, and when it was first listed.
+
+| FLUSH | scenario | segments | collisions | happens-before pairs | order violations | late, global scope (write in flight) | late, per run (in flight) | read-after-write gaps | listings |
+| ---: | --- | ---: | ---: | ---: | ---: | --- | --- | ---: | ---: |
+| 1 | same_run | 5,280 | 0 | 1,231,747 | 0 | 13 (13) | 13 (13) | 0 | 1,739 |
+| 1 | different_runs | 5,280 | 0 | 1,232,080 | 0 | 4 (4) | 0 (0) | 0 | 1,722 |
+| 5 | same_run | 5,280 | 0 | 1,232,787 | 0 | 4 (4) | 4 (4) | 0 | 1,738 |
+| 5 | different_runs | 5,280 | 0 | 1,231,685 | 0 | 8 (8) | 0 (0) | 0 | 1,701 |
+
+"Late" here is strict and per reader: one listing held a higher-generation segment of the same
+scope and not this one, and a later listing held it. The 29 observations are 26 distinct segments
+(1 in 812), far more than experiment A's 1 in 5,160 because these readers list about every 100 ms
+with three of them. "In flight": the segment's write had not yet returned when the listing that
+missed it started. A read-after-write gap would be a listing that started after the write
+returned and still missed the segment; there were none in 63,360 segment-reader pairs.
+
+Distributions over all 21,120 segments (ms):
+
+| quantity | p50 | p99 | p99.9 | max |
+| --- | ---: | ---: | ---: | ---: |
+| write return - generation | 16.2 | 37.8 | 65.7 | 203.1 |
+| write duration | 72 to 77 | 111 to 129 | 151 to 216 | 184 to 961 |
+| first listed - generation (upper bound, includes the listing's own 33 to 670 ms) | 102 | 342 | 1,007 | 1,801 |
+
+Lateness of the 26 late segments (29 observations), the time from the listing that first held a
+higher-generation segment to the listing that first held the late one: 41.6 to 188.5 ms, median
+about 81 ms; with this few samples p99 and p99.9 are the maximum, 188.5 ms. How far below the
+higher generation they were: 0.0 to 10.4 ms of generation. Return-order lateness (a segment's
+write return minus the earliest return of any higher-generation segment of its scope), which
+needs no reader: p99 11 to 17 ms, p99.9 35 to 62 ms, max 175 ms.
+
+Clocks: every generation lay inside its own write's window, which bounds the server's clock
+minus the host's to [-11.3, +36.7] ms (the host is NTP-synchronised, offset under 1 ms). No Date
+header was behind its write's generation (0 of 21,120 below the truncated generation second).
+
+**Cause, confirmed.** GCS takes the generation when the write starts committing, a median 16 ms
+(max 203 ms) before the write call returns, and the object becomes listable somewhere in between.
+Every one of the 29 late observations was a write still in flight when the listing that missed it
+started (it returned 33 to 73 ms after that listing began), and no listing ever missed a segment
+whose write had returned before the listing started. So a lower-generation write that is still
+committing can become visible after a higher-generation one that finished first. Generation order
+itself held: 0 happens-before violations in 4.9 million pairs.
+
+**Is it bounded?** By these measurements, a segment is listable by the time its write returns, so
+its lateness is at most (write return - generation): 203 ms worst case in 21,120 writes, 66 ms at
+p99.9. Nothing documents an upper bound: a request that stalls server-side between taking its
+generation and committing would be later still. A settle window makes a cursor safe against what
+was measured, with a margin, not against an arbitrary stall; the detector below is the second line.
+A design that needs no bound would stop treating the generation as a cursor: remember the segment
+names already returned (what the detector does within one process), or have every tail re-list a
+window below its cursor and drop ids it has already returned (Dagster's step-delegating executor
+supports this through `default_run_scoped_event_tailer_offset`, not used here).
+
+### Settle window and detector (`event_log_v2.py`)
+
+- **Window.** Every read after a storage-id cursor (`get_records_for_run` with an id cursor,
+  ascending; `get_event_records`/`fetch_*` with `after_cursor`; `get_logs_for_all_runs_by_log_id`)
+  and `get_maximum_record_id` returns only segments whose generation is at least `settle_seconds`
+  below the server's clock at the start of the listing. If the newest segment it would return is
+  younger, it sleeps until that one has settled and lists once more, so a read right after a write
+  returns everything written before it, just later. Reads without a cursor are unchanged.
+- **Default 0.5 s**: 2.5 times the largest (write return - generation) measured (203 ms) and
+  7.6 times its p99.9 (66 ms). The bound on the clock lags the server by the listing's duration,
+  which widens the effective window further.
+- **Clock.** The window is measured against a lower bound on the server's clock, never the host's
+  wall clock: `bucket.ServerClock` keeps `max(sample - monotonic())` over the Date header of every
+  response (truncated to the second, so never ahead), the generation of every object written and
+  the newest generation in every listing page. Both clocks advance at the same rate, so the bound
+  holds at any moment and a skewed or stepped host clock cannot make a segment look older. A
+  generation more than 3 s ahead of the Date-header bound is not used.
+- **Own writes wait too.** A segment this process just wrote can have a higher generation than
+  another process's segment that is still committing; returning it at once would let the cursor
+  pass the other one. So it waits like any other.
+- **Detector.** Per run, and once for global reads, the process keeps the names of the segments it
+  has listed and the highest storage id it has handed out or been given as a cursor. A segment
+  that first appears with ids at or below that is logged as a warning and counted
+  (`late_segments_detected`). With `late_segments: deliver` (the default) its events are appended,
+  once, to the next `get_records_for_run` tail of that run in this process whose cursor has passed
+  them; the returned cursor stays the highest in-order id. Why deliver: the run tail is how the
+  step-delegating executor and `watch` learn that a step finished, and a lost step success leaves
+  a run waiting; an event delivered out of id order is a smaller harm than one never delivered.
+  Global cursor reads only log: their consumers (sensors, automation) keep one cursor per query
+  and an out-of-order record would be counted against the wrong one. Segments this process wrote
+  are never reported late to it (a cursor above them came from its own, possibly provisional, ids).
+
+### End to end (`experiments/cursor_tail.py`)
+
+8 writer processes write a fresh run per batch (same_run) or 8 fresh runs (different_runs), one
+event per segment, while 3 separate tail processes read by storage-id cursor from -1 every 0.1 s:
+same_run with `get_records_for_run(run_id, cursor)`, different_runs with
+`get_logs_for_all_runs_by_log_id(after_cursor)`. After the writers finish the tails keep going for
+the window plus 3 s, then a fresh process lists the batch and each tail's ids are checked against
+it. 21 batches per scenario: 20,160 segments per configuration.
+
+| settle s | scenario | segments | events x tails | returned in order | returned late (detector) | never returned | late segments detected | tail latency ms p50 / p99 / max | settle waits (mean) |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| 0 | same_run | 10,080 | 30,240 | 30,239 | 1 | 0 | 1 | 2,190 / 6,687 / 8,765 | - |
+| 0 | different_runs | 10,080 | 30,240 | 30,239 | 0 | **1** | 1 | 2,304 / 6,448 / 8,039 | - |
+| 0.5 | same_run | 10,080 | 30,240 | 30,240 | 0 | 0 | 0 | 3,073 / 5,421 / 6,196 | 173 (0.76 s) |
+| 0.5 | different_runs | 10,079 | 30,237 | 30,237 | 0 | 0 | 0 | 2,882 / 5,176 / 6,012 | 183 (0.71 s) |
+
+- **Without the window** two tails skipped an event each in 60,480 deliveries: the run tail got its
+  event late from the detector (with the warning), the global tail lost it (warning logged, not
+  delivered). These tails are slow (each poll lists and reads every new segment, about 2 s per
+  read on this host), so they gave the race fewer chances than the readers above.
+- **With the window** no tail missed an event and no detector fired.
+- **Tail latency** (event received by a tail minus its segment's write return) is dominated by the
+  tails' own read cost here; the window added about 0.6 to 0.9 s at p50, close to its mean wait
+  (0.71 to 0.76 s: the window plus the listing time the clock bound lags by). The p99 and max fell,
+  within the noise of a loaded host.
+- One different_runs batch with the window ended with 479 distinct ids for 480 one-event segments
+  that were all written without error. The script keys writes by generation, so the likeliest
+  explanation is two segments that got the same generation, the first such collision seen in about
+  85,000 segments; it was not confirmed because the batch was deleted before it was examined, and
+  the script as it ran then could not tell it apart from a lost write (it now counts collisions by
+  segment name). Two segments with one generation would
+  give two events the same storage id.
+
+### Costs
+
+Upstream suites, `uv run pytest -n 8` (cells passed / failed / skipped; TestRunStorage,
+TestEventLogStorage):
+
+| read mode | target | before | with the fix | wall time with the fix |
+| --- | --- | --- | --- | --- |
+| buffer | emulator | 40 / 8 / 5, 101 / 25 / 24 | 40 / 8 / 5, 101 / 25 / 24 | 69 s (56 s before) |
+| flush | emulator | 40 / 8 / 5, 102 / 24 / 24 | 40 / 8 / 5, 102 / 24 / 24 | 83 s |
+| buffer | real GCS | 40 / 8 / 5, 101 / 25 / 24 | 40 / 8 / 5, 101 / 25 / 24 | 272 s |
+| flush | real GCS | 40 / 8 / 5, 102 / 24 / 24 | 40 / 8 / 5, 102 / 24 / 24 | 336 s |
+
+The failing test ids are the same as before, name by name, in all four. No test changed: tests
+that write and then read after a cursor still see every event, because a cursor read waits for
+the segments it would return instead of leaving them out; they only take up to about 0.5 s longer
+per such read. A first version flagged this process's own just-flushed segment as late when a
+provisional cursor was mapped to it (`test_event_log_storage_storage_id_pagination` returned the
+event twice); own segments are now never reported late to their writer.
+
+Smoke example (`examples/two_assets/smoke.py`, v2, GCS IO manager), with the fix:
+
+| job | executor | emulator: result, wall s, requests | real GCS: result, wall s, requests |
+| --- | --- | --- | --- |
+| `raw_inproc` partition a | in_process | SUCCESS, 39.0, 31 | SUCCESS, 10.6, 30 |
+| `raw_multi` partition b | multiprocess | SUCCESS, 47.3, 33 | SUCCESS, 17.3, 34 |
+| `summary_inproc` | in_process | SUCCESS, 16.5, 35 | SUCCESS, 9.6, 34 |
+| `summary_multi` | multiprocess | SUCCESS, 38.0, 38 | SUCCESS, 16.3, 37 |
+
+Read-back on both: 4 runs SUCCESS with 16 / 18 / 21 / 23 events, 2 processes in each multiprocess
+run, no timestamp inversion, 47 requests, no late-segment warning. The emulator wall times were
+taken while the real-GCS suites ran on the same host and are not comparable; the real-GCS times
+match the earlier run (9.9 / 16.5 / 10.1 / 16.6 s).

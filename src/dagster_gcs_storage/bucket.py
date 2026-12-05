@@ -7,6 +7,8 @@ implementation; it runs against real GCS or, in tests, against fake-gcs-server t
 
 from __future__ import annotations
 
+import email.utils
+import logging
 import os
 import random
 import threading
@@ -15,6 +17,77 @@ from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+
+
+log = logging.getLogger(__name__)
+
+#: a generation more than this far ahead of the Date-header bound is not taken as a clock sample
+GENERATION_SAMPLE_SLACK = 2.0
+
+
+class ServerClock:
+    """A lower bound on the server's clock, kept against this host's monotonic clock.
+
+    Every sample is a server time (seconds since the epoch) that the server had certainly reached
+    when the sample was taken: the ``Date`` header of a response (whole seconds, truncated, so
+    never ahead of the server), the generation of an object a write just created, or the
+    generation of an object a listing just returned (GCS generations are microsecond commit
+    timestamps). ``offset = sample - monotonic()`` taken when the response is handled is a lower
+    bound on ``server time - monotonic()`` at any moment, before or after, because both clocks
+    run at the same rate; the clock keeps the largest one. ``now()`` is then never ahead of the
+    server, whatever the host's wall clock says: the host's wall clock is not used at all, so a
+    skewed or stepped local clock cannot make a segment look older than it is. A sample taken
+    late (response handled after it arrived) only makes the bound more conservative.
+
+    Generation samples are tighter (microseconds, no truncation) but trust that generations are
+    timestamps; one more than ``GENERATION_SAMPLE_SLACK`` seconds ahead of the Date-header bound
+    is ignored (and logged once), so a change in how GCS assigns generations cannot push the
+    bound ahead of the server.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._date_off: float | None = None
+        self._gen_off: float | None = None
+        self._warned = False
+        self.samples = 0
+
+    def observe_date(self, server_seconds: float, at: float | None = None) -> None:
+        off = server_seconds - (time.monotonic() if at is None else at)
+        with self._lock:
+            self.samples += 1
+            if self._date_off is None or off > self._date_off:
+                self._date_off = off
+
+    def observe_generation(self, generation: int, at: float | None = None) -> None:
+        off = generation / 1e6 - (time.monotonic() if at is None else at)
+        with self._lock:
+            if self._date_off is not None and off > self._date_off + 1.0 + GENERATION_SAMPLE_SLACK:
+                if not self._warned:
+                    self._warned = True
+                    log.warning(
+                        "dagster-gcs-storage: object generation %s is not a timestamp near the "
+                        "server's Date header; generations are not used as clock samples",
+                        generation,
+                    )
+                return
+            self.samples += 1
+            if self._gen_off is None or off > self._gen_off:
+                self._gen_off = off
+
+    def offset(self) -> float | None:
+        """Lower bound on server time minus ``time.monotonic()``, or None before any sample."""
+        with self._lock:
+            offs = [o for o in (self._date_off, self._gen_off) if o is not None]
+        return max(offs) if offs else None
+
+    def now(self, at: float | None = None) -> float | None:
+        """Lower bound on the server's time (epoch seconds) at monotonic time ``at`` (default:
+        now), or None before any sample."""
+        off = self.offset()
+        if off is None:
+            return None
+        return (time.monotonic() if at is None else at) + off
 
 
 class PreconditionFailed(Exception):
@@ -58,6 +131,8 @@ class BucketStore(ABC):
 
     def __init__(self) -> None:
         self.requests = RequestCounter()
+        #: lower bound on the server's clock; implementations feed it from their responses
+        self.clock = ServerClock()
 
     def set_read_workers(self, n: int) -> None:
         self.read_workers = n
@@ -136,8 +211,20 @@ class GCSBucketStore(BucketStore):
         else:
             self._client = storage.Client(project=project)
         self._bucket = self._client.bucket(bucket)
+        # Every response (uploads, listings, reads) passes its Date header to the server clock.
+        self._client._http.hooks.setdefault("response", []).append(self._on_response)
         self.bucket_name = bucket
         self.prefix = prefix.strip("/") + "/" if prefix.strip("/") else ""
+
+    def _on_response(self, response, *args, **kwargs):
+        at = time.monotonic()
+        date = response.headers.get("Date")
+        if date:
+            try:
+                self.clock.observe_date(email.utils.parsedate_to_datetime(date).timestamp(), at)
+            except (TypeError, ValueError):
+                pass
+        return response
 
     def _full(self, key: str) -> str:
         return self.prefix + key
@@ -180,7 +267,9 @@ class GCSBucketStore(BucketStore):
                     if_generation_match=if_generation_match,
                     retry=None,
                 )
-                return int(blob.generation)
+                gen = int(blob.generation)
+                self.clock.observe_generation(gen)
+                return gen
             except GPreconditionFailed as e:
                 raise PreconditionFailed(key) from e
             except TooManyRequests:
@@ -207,8 +296,11 @@ class GCSBucketStore(BucketStore):
         it = self._client.list_blobs(self._bucket, **kwargs)
         for page in it.pages:
             self.requests.add("list")
-            for blob in page:
-                yield ObjectInfo(self._rel(blob.name), int(blob.generation), blob.metadata)
+            at = time.monotonic()
+            infos = [ObjectInfo(self._rel(b.name), int(b.generation), b.metadata) for b in page]
+            if infos:
+                self.clock.observe_generation(max(o.generation for o in infos), at)
+            yield from infos
 
     def list_dirs(self, prefix: str) -> list[str]:
         it = self._client.list_blobs(self._bucket, prefix=self._full(prefix), delimiter="/")

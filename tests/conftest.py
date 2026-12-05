@@ -110,7 +110,8 @@ def storage_config():
 
     LAYOUT (v1 | v2) overrides the storage's default layout and EVENT_ID_SCHEME its default id
     scheme (v2: generation | time | block; v1: time | block | runseq); READ_MODE (buffer | flush)
-    sets v2's read mode. Against
+    sets v2's read mode and
+    SETTLE_SECONDS its settle window. Against
     a real bucket the test's prefix is deleted when the test ends.
     """
     base = os.environ.get(SESSION_PREFIX_ENV, "t")
@@ -121,6 +122,8 @@ def storage_config():
         config["layout"] = os.environ["LAYOUT"]
     if os.environ.get("READ_MODE"):
         config["read_mode"] = os.environ["READ_MODE"]
+    if os.environ.get("SETTLE_SECONDS"):
+        config["settle_seconds"] = float(os.environ["SETTLE_SECONDS"])
     yield config
     if real_bucket():
         delete_prefix(config["bucket"], config["prefix"])
