@@ -95,10 +95,16 @@ class AssetCheckReadsMixin:
                 if ak in wipes and r.event_log_entry.timestamp <= wipes[ak]:
                     continue
                 records.append(r)
-        records.sort(key=lambda r: r.storage_id)
+        # Layout v2 in buffer read mode returns this process's unwritten events with provisional
+        # ids above every stored one; a flush between the two queries above can leave a planned
+        # event provisional and its evaluation already stored. Map provisional ids to the stored
+        # ids they became, so the replay sees the events in the order they were written.
+        to_stored = getattr(self, "_cursor_value", None) or (lambda sid: sid)
+        records = [(to_stored(r.storage_id), r) for r in records]
+        records.sort(key=lambda sr: sr[0])
         rows: dict[AssetCheckKey, list[_Row]] = {}
         open_rows: dict[tuple[AssetCheckKey, str, str | None], _Row] = {}
-        for rec in records:
+        for sid, rec in records:
             entry = rec.event_log_entry
             de = entry.dagster_event
             if de is None:
@@ -110,13 +116,13 @@ class AssetCheckReadsMixin:
                 parts = subset.get_partition_keys() if subset else [None]
                 for p in parts:
                     row = _Row(
-                        id=rec.storage_id,
+                        id=sid,
                         key=key,
                         run_id=entry.run_id,
                         partition=p,
                         status=AssetCheckExecutionRecordStatus.PLANNED,
                         event=entry,
-                        event_storage_id=rec.storage_id,
+                        event_storage_id=sid,
                         create_timestamp=entry.timestamp,
                     )
                     rows.setdefault(key, []).append(row)
@@ -127,20 +133,20 @@ class AssetCheckReadsMixin:
                 row = open_rows.get((key, entry.run_id, p))
                 if row is None:
                     row = _Row(
-                        id=rec.storage_id,
+                        id=sid,
                         key=key,
                         run_id=entry.run_id,
                         partition=p,
                         status=_status(data),
                         event=entry,
-                        event_storage_id=rec.storage_id,
+                        event_storage_id=sid,
                         create_timestamp=entry.timestamp,
                     )
                     rows.setdefault(key, []).append(row)
                     open_rows[(key, entry.run_id, p)] = row
                 row.status = _status(data)
                 row.event = entry
-                row.event_storage_id = rec.storage_id
+                row.event_storage_id = sid
                 row.materialization_storage_id = target.storage_id if target else None
         for rs in rows.values():
             rs.sort(key=lambda r: r.id)
