@@ -41,6 +41,10 @@ storage (empty cells before that).
 | 2026-12-05 | backfills, emulator, READ_MODE=flush | 50 / 3 / 0 | 102 / 24 / 24 |
 | 2026-12-05 | backfills, real GCS bucket | 50 / 3 / 0 | 101 / 25 / 24 |
 | 2026-12-05 | backfills, real GCS bucket, READ_MODE=flush | 50 / 3 / 0 | 102 / 24 / 24 |
+| 2026-12-05 | schedule storage and heartbeats (PR 2), emulator | 52 / 1 / 0 | 101 / 25 / 24 | 37 / 0 / 0 |
+| 2026-12-05 | schedule storage, emulator, READ_MODE=flush | 52 / 1 / 0 | 102 / 24 / 24 | 37 / 0 / 0 |
+| 2026-12-05 | schedule storage, real GCS bucket | 52 / 1 / 0 | 101 / 25 / 24 | 37 / 0 / 0 |
+| 2026-12-05 | schedule storage, real GCS bucket, READ_MODE=flush | 52 / 1 / 0 | 102 / 24 / 24 | 37 / 0 / 0 |
 <!-- scores:end -->
 
 ## Emulator check (`experiments/precondition_probe.py`, formerly `emulator_probe.py`)
@@ -1497,3 +1501,101 @@ targets.
 `partitionBackfillsOrError` lists the backfill with its final status. The daemon still logged
 errors from the gaps that the next sections close (heartbeats, schedule storage, `get_pool_limits`,
 `get_freshness_state_records`); none stopped the backfill.
+
+### Schedule storage and daemon heartbeats (`schedules.py`, `heartbeats.py`)
+
+`GCSDagsterStorage.schedule_storage` is now a `GCSScheduleStorage` over the same bucket (both
+layouts), and the run storages keep daemon heartbeats.
+
+```
+schedules/instigators/<quoted selector id>.json   InstigatorState; type, status, repository ids in metadata
+schedules/tick-slots/<nnnn>                       create-only claim of tick slot nnnn by a selector id
+schedules/ticks/<nnnn>/<first tick id>.json       a page of up to 100 ticks of one instigator
+schedules/evaluations/<evaluation id>.json        automation condition evaluations of one evaluation id
+daemons/heartbeats/<daemon type>                  latest heartbeat (also in metadata)
+```
+
+**Tick volume.** One object per tick would leave 2,880 small objects a day for a sensor on a
+30 s interval, 20,160 under Dagster's default 7-day retention of skipped sensor ticks, and every
+success forever. Ticks are kept in pages of 100 per instigator instead; only the newest page takes
+new ticks, so a 30 s sensor leaves 29 page objects a day. `purge_ticks` (which the sensor daemon
+calls after every tick) lists the instigator's pages at most once per 5 minutes per process,
+rewrites or deletes the pages whose ticks it removes, and merges neighbouring rewritten pages
+while they fit in one, so the page count follows the ticks that survive retention, not the ticks
+ever written. Tick ids are `(milliseconds << 20) | (slot << 8) | sequence`: increasing within an
+instigator, unique across instigators (each claims its own slot, 4,096 in all), below 2**63, and
+`get_tick(id)` finds the page from the slot in the id. The page holding the newest ticks takes two
+writes per tick (create, then update), each a compare-and-swap with the generation the writer
+cached from its last write, so no read is needed; under one write per second per object a single
+instigator can tick about every 2 s before GCS starts answering 429 (retried).
+
+`experiments/tick_cost.py` drives the storage the way the SensorDaemon does on each tick of one
+sensor (read the latest tick, create a tick, update it, write the instigator state with the new
+cursor, purge) over 2 simulated days of 30 s ticks, keeping skipped ticks 1 day (Dagster keeps
+them 7; the shorter retention scales the run down, the purge behaves the same) and one tick in
+100 a success (kept forever). Emulator; request counts are real, timestamps simulated:
+
+| simulated time | ticks written | tick objects |
+| ---: | ---: | ---: |
+| 0.5 day | 1,440 | 15 |
+| 1 day | 2,880 | 29 |
+| 1.5 days | 4,320 | 30 |
+| 2 days | 5,760 | 30 |
+
+Once retention starts purging, the count stays at the pages of the last day plus one page of
+merged successes (2,918 ticks kept at the end). Before page compaction across purges was added,
+the same run ended with 58 objects: each purge thinned one page to its single success and left it.
+
+| call (once per tick) | requests per tick | by kind |
+| --- | ---: | --- |
+| `get_ticks(limit=1)` | 1.000 | list 1.000 |
+| `create_tick` | 1.001 | write 1.000 (plus a list when a new page starts) |
+| `update_tick` | 1.000 | write 1.000 |
+| `update_instigator_state` | 1.000 | write 1.000 |
+| `purge_ticks` (lists at most every 5 min) | 0.155 | list 0.100, write 0.050, delete 0.005 |
+| all | 4.155 | list 1.100, write 3.050, delete 0.005 |
+
+So a 30 s sensor costs about 4.2 requests per tick, all class A operations (writes and lists),
+about 12,000 a day, and writes about one small object's worth of new state per tick into a
+rewritten page of up to 100 ticks.
+
+Daemon demo (`daemon_demo.py schedule`, after the backfill phase on the emulator): GraphQL
+`schedulesOrError` answers (it raised `Schedule storage not available` before);
+`startSensor` and `startSchedule` write instigator state; the sensor ticked every 30 s
+(SKIPPED) and one tick read back by id through `instigationStateOrError { tick(tickId) }`; the
+`* * * * *` schedule fired twice with SUCCESS ticks and both runs succeeded; every daemon was
+healthy in `daemonHealth`.
+
+| target | daemon requests per minute, idle | sensor: requests (writes) per tick above idle | schedule | daemon health |
+| --- | ---: | --- | --- | --- |
+| emulator | 135.5 (11 writes) | 5.9 (3.7) | 2 SUCCESS ticks, 2 runs SUCCESS | all 6 healthy |
+| real GCS | 91.5 (10.5 writes; per minute: 53 lists, 16 reads, 12 other) | 11.5 (4.4) | 2 SUCCESS ticks after 88 s, 2 runs SUCCESS | all 6 healthy |
+
+"Idle" is `dagster-daemon run` with no schedule or sensor running and nothing queued; on real GCS
+more than half of it is listings (the run queue every few seconds, backfills, instigator state)
+and the writes are the six heartbeats. At list prices that idle polling is about 130,000 requests
+a day, most of them class A: the daemon is the part of the deployment that is never at rest
+while it is up. With the sensor running, the daemon's own requests per tick (11.5 on real GCS)
+are higher than the storage calls `tick_cost.py` counts (4.2), because the SensorDaemon also
+re-reads instigator state and ticks around each evaluation. Both demo windows are short (10 and 11
+ticks) and the host was loaded, so the per-tick figures from the demo are rough.
+
+Heartbeats: `add_daemon_heartbeat` overwrites one object per daemon type (1 write; six daemons
+every 30 s is 12 writes a minute, each to its own object); `get_daemon_heartbeats` is 1 list,
+because the heartbeat rides in custom metadata (a read only for one too large for metadata).
+
+Automation condition evaluations are one object per evaluation id, keyed by entity key inside,
+with the keys in metadata for filtering; `purge_asset_evaluations` deletes by creation time. They
+are written only when the AssetDaemon evaluates assets with automation conditions. Nothing in this
+part is stubbed: every `ScheduleStorage` method is implemented. Simplifications: `get_ticks` keys
+ticks by selector id (the SQL storages fall back to the origin id for ticks written before
+selector ids existed), and one writer per instigator is assumed, as Dagster's daemons guarantee
+(two processes creating ticks for one instigator at once could each start a page with the same
+first id).
+
+Suites: run storage 50 / 3 / 0 to 52 / 1 / 0 on all four targets (`test_add_heartbeat` and
+`test_wipe_heartbeats` failed to passed; `test_alembic_stamp` still fails by design); event log
+unchanged with the same failing tests; schedule storage 37 / 0 / 0 everywhere (new). The upstream
+`TestScheduleStorage` suite ships in the dagster wheel
+(`dagster/_utils/test/schedule_storage.py`); it is vendored as `tests/upstream/schedule_storage.py`
+from the 1.13.31 tag like the other two and runs against `instance.schedule_storage`.
