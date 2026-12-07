@@ -95,8 +95,15 @@ instance config. What this backend now covers, and what it does not:
 - Asset check reads: checks and their executions in the UI and GraphQL.
 - The asset partition status cache, so a cold webserver reads a partitioned asset's status in a
   few requests (3 instead of 155 for 21 multi-partition keys, `RESULTS.md`).
-- Concurrency and freshness reads answer "nothing configured" (no pool limits, no freshness
-  state), so the queued run coordinator and the FreshnessDaemon run quietly.
+- Concurrency reads answer "nothing configured" (no pool limits), so the queued run coordinator
+  runs quietly.
+- Freshness state: the latest `FRESHNESS_STATE_CHANGE` per asset is kept in the asset's latest
+  document (`assets/latest/`), and `get_freshness_state_records` answers from it as the SQL
+  storages do. The FreshnessDaemon evaluates every asset every 30 seconds and stores an event
+  only when an asset's state changes. Versions before this answered "no record", so the daemon
+  stored one event per asset on every pass (one segment and one claim marker each, about 330 a
+  minute for 160 assets), and every global event query listed and read them. To remove the
+  ones an older version left in a bucket, see "Freshness cleanup".
 - Compute logs: not this package, but dagster-gcp's `GCSComputeLogManager` keeps them in the same
   bucket; asset outputs can go there through a GCS IO manager.
 
@@ -105,9 +112,8 @@ instance config. What this backend now covers, and what it does not:
 - Concurrency pools (`concurrency.pools`, op or run pool limits): setting or claiming slots raises.
   Leave pool limits unset.
 - Dynamic partitions (`DynamicPartitionsDefinition`): all five methods raise.
-- Freshness state is not recorded (freshness policies evaluate nothing), data version tracking
-  across partitions (`get_updated_data_version_partitions`) raises, and so does
-  `wipe_asset_partitions`.
+- Data version tracking across partitions (`get_updated_data_version_partitions`) raises, and
+  so does `wipe_asset_partitions`.
 - The asset check write-time check for duplicate planned events (the SQL storages raise from
   `store_event`).
 - High volume. Every global query lists objects and filters in memory; storage ids are large
@@ -196,6 +202,30 @@ background thread at most once per interval, and across processes about once per
 compare-and-swap on `compaction/last`). It is off by default because it adds requests to
 processes that should be cheap at rest; see `RESULTS.md`, "Compaction", for what a pass costs.
 
+## Freshness cleanup
+
+Versions that did not record freshness state left one `FRESHNESS_STATE_CHANGE` event per asset
+per FreshnessDaemon pass under `events/YYYY/MM/DD/_runless/` (as segments with claim markers, or
+folded into compacted objects). Compaction keeps them, and every global event query still lists
+and reads them. A one-time command removes them (layout v2):
+
+```bash
+python -m dagster_gcs_storage purge-freshness            # dry run (default): prints counts as JSON
+python -m dagster_gcs_storage purge-freshness --delete   # deletes what the dry run counts
+python -m dagster_gcs_storage purge-freshness --bucket my-bucket --prefix dagster [--min-age-seconds 600]
+```
+
+It reads every object in the `_runless` directories and deletes a segment or compacted object
+only when every event in it is a `FRESHNESS_STATE_CHANGE`, together with the claim markers of the
+deleted segments. An object holding any other event (an asset event reported without a run, a log
+line) is kept whole and counted under `kept` / `kept_types`; nothing outside `_runless`
+directories and nothing younger than `--min-age-seconds` (600 s by default, at least 30) is
+touched. Run it after deploying a version that records freshness state, with the daemon stopped
+(the instance scaled to zero, for example as a Cloud Run job with the code server's image and
+`DAGSTER_HOME`): an older daemon writes new events as fast as they are deleted. Run the dry run
+first and check its counts. The asset latest documents are not touched; the freshness state they
+hold does not refer to the deleted objects.
+
 ## Layout in the bucket
 
 Layout v2 (default):
@@ -206,7 +236,8 @@ runs/YYYY/MM/DD/<run_id>.json                one object per run; indexed columns
 events/YYYY/MM/DD/<run_id>/<writer>-<n>.jsonl  one immutable segment per flush per run
 events/YYYY/MM/DD/_runless/<writer>-<n>.jsonl  events with no run
 event-runs/<run_id>                          date of a run's events when the run has no by-id pointer
-assets/latest/<asset key>                    latest materialization/observation/planned/failed, per partition
+assets/latest/<asset key>                    latest materialization/observation/planned/failed, per partition;
+                                             latest freshness state change
 assets/wipes/<asset key>                     asset wipe tombstones
 assets/status/<asset key>                    partition status cache value per asset
 snapshots/<snapshot_id>                      job and execution plan snapshots, content-addressed

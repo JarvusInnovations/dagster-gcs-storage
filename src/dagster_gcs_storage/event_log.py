@@ -24,6 +24,7 @@ from urllib.parse import quote, unquote
 
 from dagster._core.assets import AssetDetails
 from dagster._core.definitions.asset_key import AssetKey
+from dagster._core.definitions.freshness import FreshnessStateRecord
 from dagster._core.event_api import (
     AssetRecordsFilter,
     EventLogCursor,
@@ -673,9 +674,17 @@ class GCSEventLogStorage(AssetCheckReadsMixin, StatusCacheMixin, EventLogStorage
     def get_updated_data_version_partitions(self, asset_key, partitions, since_storage_id): ...
 
     def get_freshness_state_records(self, keys):
-        # Empty rather than raising: no freshness state is recorded (FreshnessDaemon reads this
-        # for every asset; with no records it evaluates nothing).
-        return {}
+        """The latest FRESHNESS_STATE_CHANGE per asset key, as the SQL storages answer it. The
+        FreshnessDaemon reads this every iteration and stores an event for every asset whose
+        state differs from it, so answering "no record" would make it store one event per asset
+        per iteration. Layout v1 scans the event log (layout v2 overrides this with its latest
+        documents)."""
+        wanted = set(keys)
+        latest: dict[AssetKey, EventLogEntry] = {}
+        for e in self._live_asset_events():
+            if e.event_type == DagsterEventType.FRESHNESS_STATE_CHANGE and e.asset_key in wanted:
+                latest[e.asset_key] = e.entry  # ascending ids: the last one wins
+        return {k: FreshnessStateRecord.from_event_log_entry(v) for k, v in latest.items()}
 
     @stub("dynamic partitions: SUPPORTS_DYNAMIC_PARTITIONS = False")
     def get_dynamic_partitions(self, partitions_def_name): ...

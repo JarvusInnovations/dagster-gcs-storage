@@ -2023,3 +2023,33 @@ SQL storages. Outside this package: dagster-gcp's compute log manager writes obj
   segment once per run, 9,249 for the 90-step run. Batch deletes (the JSON API batch endpoint)
   would cut the delete requests' latency, not their count.
 - **Global reads still read one object per run** cold (see item 6); no per-day object.
+
+## Freshness state (`get_freshness_state_records`)
+
+**What a deployment showed.** The quiet stub above answered `get_freshness_state_records` with
+`{}`. The FreshnessDaemon (Dagster 1.13.31, `dagster/_daemon/freshness.py`) evaluates every asset
+every 30 seconds and stores a `FRESHNESS_STATE_CHANGE` event whenever the stored record is missing
+or holds another state, so with no record it stored one event per asset per pass. On a deployed
+on-demand instance with 163 assets and no freshness policies (every event UNKNOWN to
+NOT_APPLICABLE) that was 320 to 340 new `_runless` segments a minute while the daemon ran, each
+with a claim marker and a read of the asset's latest document. Two days' `_runless` compacted
+objects held 8,767 and 9,973 events, all of them `FRESHNESS_STATE_CHANGE`, while the instance
+had one run; one session's uncompacted `_runless` directory passed 10,000 segments
+(it is never compacted while the daemon writes to it, since its newest segment is never 600 s
+old). Every global event query lists and reads them: on the cold webserver (0.25 vCPU) the asset
+graph's `AssetGraphLiveQuery` ran into the 300 s request timeout three times, and other requests
+were refused (HTTP 429) for about five minutes, which also stalled the run timeline, the landing
+page, although its own run-storage queries answer in under a second.
+
+**What changed.** Layout v2 keeps the asset's latest `FRESHNESS_STATE_CHANGE` in its latest
+document (`top.fresh`: storage id, timestamp, the serialized entry), filled by the same
+compare-and-swap that keeps the other latest events, and answers
+`get_freshness_state_records` with `FreshnessStateRecord.from_event_log_entry` of it, as the SQL
+storages do from their latest such event. A document written before has no `top.fresh` and reads
+as no record. Freshness state alone does not make an asset exist (`all_asset_keys`), and an asset
+wipe clears it. Layout v1 answers from a scan of the event log. `tests/test_freshness.py` runs the
+daemon's own iteration against the storage: the first pass stores one event per asset, further
+passes store none, a pass after a state change stores exactly one, and a new instance (a daemon
+started again) stores none. `python -m dagster_gcs_storage purge-freshness` (`purge.py`,
+`tests/test_purge.py`) removes what older versions left: `_runless` objects whose every event is
+a freshness change, with their markers; dry run by default.
