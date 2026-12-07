@@ -16,8 +16,11 @@ Layout under the configured prefix:
     event-runs/<run_id>     date pointer for events of a run that has no ``by-id/`` pointer
     assets/latest/<quoted asset key>
         One small JSON document per asset key: the latest materialization, observation,
-        planned materialization and failed materialization overall and per partition, kept up to
-        date under compare-and-swap whenever a segment holding asset events is flushed.
+        planned materialization and failed materialization overall and per partition, and the
+        latest freshness state change (``top.fresh``, which answers
+        ``get_freshness_state_records``), kept up to date under compare-and-swap whenever a
+        segment holding asset events is flushed. A document written before ``top.fresh``
+        existed has no such entry and reads as "no freshness record".
         Custom metadata ``dgs`` = {"exists": 0|1}, so a listing answers all_asset_keys.
     assets/wipes/<quoted asset key>   wipe tombstones, as in layout v1
     gens/<generation, 19 digits>
@@ -114,6 +117,7 @@ from urllib.parse import quote, unquote
 
 from dagster._core.assets import AssetDetails
 from dagster._core.definitions.asset_key import AssetKey
+from dagster._core.definitions.freshness import FreshnessStateRecord
 from dagster._core.event_api import EventLogCursor, EventLogRecord
 from dagster._core.events import (
     ASSET_EVENTS,
@@ -232,6 +236,10 @@ LATEST_SLOTS = {
 }
 FULL_ENTRY_SLOTS = {"mat", "obs", "failed"}
 TAGGED_SLOTS = {"mat", "obs"}
+#: entry in a latest document's "top" holding the asset's latest FRESHNESS_STATE_CHANGE event
+#: (overall only, no partitions). Not a LATEST_SLOTS slot: it has no "parts" map and does not
+#: make the asset exist.
+FRESHNESS_SLOT = "fresh"
 
 
 def generation_id(generation: int, line: int) -> int:
@@ -1423,6 +1431,16 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
                 continue
             if doc["first"] is None or e.storage_id < doc["first"]:
                 doc["first"], changed = e.storage_id, True
+            if e.event_type == DagsterEventType.FRESHNESS_STATE_CHANGE:
+                cur = doc["top"].get(FRESHNESS_SLOT)
+                if cur is None or cur["id"] < e.storage_id:
+                    doc["top"][FRESHNESS_SLOT] = {
+                        "id": e.storage_id,
+                        "ts": e.entry.timestamp,
+                        "entry": serialize_value(e.entry),
+                    }
+                    changed = True
+                continue
             slot = LATEST_SLOTS.get(e.event_type)  # type: ignore[arg-type]
             if slot is None:
                 continue
@@ -1601,6 +1619,23 @@ class GCSEventLogStorageV2(GCSEventLogStorage):
                     ),
                 )
             )
+        return out
+
+    def get_freshness_state_records(
+        self, keys: Sequence[AssetKey]
+    ) -> Mapping[AssetKey, FreshnessStateRecord]:
+        """The asset's latest FRESHNESS_STATE_CHANGE, as the SQL storages answer it (their
+        latest such event per asset key, through ``FreshnessStateRecord.from_event_log_entry``),
+        read from the latest documents. Keys without one, including documents written before
+        freshness state was recorded, are left out. The FreshnessDaemon compares this record's
+        state with the one it computes and stores an event only when they differ."""
+        docs = self._docs(list(keys))
+        out = {}
+        for k, doc in docs.items():
+            item = doc.get("top", {}).get(FRESHNESS_SLOT)
+            if item is not None:
+                entry = deserialize_value(item["entry"], EventLogEntry)
+                out[k] = FreshnessStateRecord.from_event_log_entry(entry)
         return out
 
     def get_latest_materialization_events(
