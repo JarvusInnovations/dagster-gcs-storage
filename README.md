@@ -1,28 +1,81 @@
 # dagster-gcs-storage
 
-An experimental Dagster storage backend that keeps run storage and the event log in one Google
-Cloud Storage bucket. No SQL database and no disk or block storage.
+An experimental [Dagster](https://dagster.io/) storage backend that keeps run storage, the event
+log and schedule storage in one Google Cloud Storage bucket. No SQL database and no disk or block
+storage.
 
-It is meant for low-volume pipelines that run on demand or a few times a year and scale to
-zero between runs, where keeping a Postgres instance alive costs more than the pipeline.
+It is for low-volume pipelines that run on demand or a few times a year and scale to zero
+between runs, where keeping a Postgres instance alive costs more than the pipeline. For
+anything busier, or where a database is already running, use Dagster's own Postgres storage.
 
-## Status
+It pairs with the Terraform module
+[`JarvusInnovations/terraform-google-dagster-cloud-run`](https://github.com/JarvusInnovations/terraform-google-dagster-cloud-run),
+which runs Dagster's webserver, daemon and code server on Cloud Run with no database.
 
-**Experimental.** This repository is a set of experiments, not a supported package. See
-[`experiments/RESULTS.md`](experiments/RESULTS.md) for what works, what is stubbed and what was
-measured. Everything has been run against the `fake-gcs-server` emulator and against a real GCS
-bucket. On real GCS, writes to one object name are rate-limited to about one per second after a
-burst of about ten, so the default layout (v2) avoids funnelling routine writes through a single
-object.
+## Status and limits
 
-Two layouts are selectable with `layout`:
+**Experimental.** Use it where losing or rebuilding Dagster's run history would be an
+inconvenience, not an outage. The details and measurements behind everything in this section are
+in [`experiments/RESULTS.md`](experiments/RESULTS.md).
 
-- **v2 (default):** runs under date paths with their indexed columns in object metadata, a
-  create-only pointer per run id, no run counter object; events buffered per process and written
-  as immutable JSONL segments, with ids taken from the segment's GCS generation; one small
-  "latest" object per asset key for asset lookups.
-- **v1:** one object per run and one object per `store_event` call, a run counter object, and
-  event ids assigned before the write (`time`, `block` or `runseq`). Kept for comparison.
+**Supported Dagster versions: 1.13.31 to 1.13.33** (dagster-gcp 0.29.31 to 0.29.33), Python
+3.12. The package subclasses Dagster's private storage classes (`dagster._core.storage...`) and
+imports other private modules, which can change in any Dagster release, so `pyproject.toml`
+admits only releases that have been tested and nothing newer. All the measurements below, and
+every real-bucket run, used 1.13.31. On the emulator, 1.13.32 and 1.13.33 pass the test suite
+with exactly the same results, and the end-to-end smoke example (`examples/two_assets/`) passes on
+1.13.33; CI runs the suite on each release in the range. A new Dagster release joins the range
+once it passes there.
+
+**What has been run against a real GCS bucket** (as well as the
+[fake-gcs-server](https://github.com/fsouza/fake-gcs-server) emulator):
+
+- Dagster's own storage test suites for run, event log and schedule storage, vendored in
+  `tests/upstream/`. Current scores (passed / failed / skipped): run storage 52 / 1 / 0, event log
+  110 / 17 / 23, schedule storage 37 / 0 / 0. Every failure is a feature listed under "Not
+  supported" below, or a test that expects SQL-only behaviour (an alembic revision, small dense
+  event ids).
+- Concurrent writers: 100,000 event segments from 72 writer threads with live readers, checked
+  for lost, duplicated and reordered events.
+- End-to-end jobs with the in-process and multiprocess executors, a read-only webserver walked
+  through GraphQL, a partition backfill and a schedule driven by `dagster-daemon run`, and
+  compaction while the webserver and daemon were running.
+- A kill test (SIGKILL and SIGTERM in the middle of a run).
+
+**Not supported** (these raise, or answer "nothing configured"):
+
+- Concurrency pools and op or run pool limits.
+- Dynamic partitions (`DynamicPartitionsDefinition`).
+- Data version tracking across partitions, and wiping single asset partitions.
+- Several writers to one run beyond what Dagster's multiprocess executor does (see "Supported
+  model").
+- High volume: every global query lists objects and filters them in memory. Hundreds or a few
+  thousand runs are fine; much more is not.
+
+**Write rates.** Real GCS allows about one write per second to a single object name, after a burst
+of about ten. The default layout (v2) avoids sending routine writes through a single object. Rate
+limited writes (HTTP 429) are retried with backoff. With 72 writer threads at once, real GCS took
+170 to 210 event segments a second in total, at about two requests per segment.
+
+**What a hard kill can lose.** Events are buffered per process and written every 50 events or
+2 seconds. Run status changes, step results and asset materializations are written at once. A
+SIGKILL, out-of-memory kill or lost machine loses up to `flush_seconds` (2 s) of other events
+(log lines, engine events) from that process, and leaves the run in `STARTED` until something
+marks it failed, as with any Dagster storage without run monitoring. Nothing already in the
+bucket is corrupted. SIGTERM flushes the buffer first.
+
+**A running daemon is not free.** `dagster-daemon run` polls the bucket continuously: about 90
+requests a minute on real GCS with nothing scheduled.
+
+## Install
+
+```bash
+uv add dagster-gcs-storage
+```
+
+or `pip install dagster-gcs-storage`. This also installs `dagster` and `dagster-gcp` within the
+supported range above; a project that already depends on a Dagster release outside that range
+cannot install it.
 
 ## Supported model
 
@@ -138,6 +191,8 @@ instance config. What this backend now covers, and what it does not:
 
 ## Configuration
 
+Point Dagster at the bucket in `$DAGSTER_HOME/dagster.yaml`:
+
 ```yaml
 # dagster.yaml
 storage:
@@ -160,12 +215,67 @@ storage:
       compact_min_age_seconds: 600   # v2: compact a finished run once its newest segment is this old
 ```
 
+Only `bucket` is required; the values shown for the rest are the defaults.
+`examples/on_demand_instance/` has a complete `dagster.yaml` for a scale-to-zero deployment.
+
+| key | default | what it does |
+| --- | --- | --- |
+| `bucket` | (required) | The GCS bucket. Accepts `{env: VAR}` like other Dagster string settings. The bucket must already exist; the backend never creates or changes it. |
+| `prefix` | `""` | Key prefix for every object, so one bucket can hold several instances or other data. Accepts `{env: VAR}`. |
+| `project` | none | Google Cloud project for the storage client. Normally unnecessary: the bucket name is enough and Application Default Credentials supply the rest. |
+| `layout` | `v2` | Object layout; see "Choosing a layout". |
+| `event_id_scheme` | `generation` (v2), `time` (v1) | How event storage ids are made. Leave the default; the others exist for comparison (`RESULTS.md`, experiment 3). |
+| `flush_events` | `50` | v2: a process writes its buffered events once it holds this many. |
+| `flush_seconds` | `2.0` | v2: ... or once the oldest buffered event is this old. This is also the most a hard kill can lose. |
+| `read_mode` | `buffer` | v2: in the writing process, `buffer` makes reads include events not yet written (their ids change once written); `flush` writes them before reading. |
+| `settle_seconds` | `0.5` | v2: cursor reads do not return or pass a segment younger than this, so a slow concurrent write is not skipped. `0` turns it off. |
+| `late_segments` | `deliver` | v2: what a cursor read does with a segment that shows up below a cursor it already passed: `deliver` returns its events once, `log` only logs it. |
+| `relist_seconds` | `600` | v2: how far below its cursor a cursor read looks for such late segments. |
+| `compact_interval_minutes` | `0` (off) | v2: when above 0, a process that lists runs starts a compaction pass in the background at most this often. See "Compaction". |
+| `compact_min_age_seconds` | `600` | v2: a finished run is compacted only once its newest segment is this old (at least 30). |
+| `compact_eager` | `false` | For the test suite only. Leave it unset. |
+
 The bucket is reached with Application Default Credentials. When `STORAGE_EMULATOR_HOST` is set,
 the client talks to that emulator with anonymous credentials instead. Writes rate-limited by GCS
 (HTTP 429) are retried with exponential backoff.
 
 Asset outputs are not Dagster storage: to keep them in the bucket too, use a GCS IO manager such
-as dagster-gcp's `GCSPickleIOManager` (the smoke example does).
+as dagster-gcp's `GCSPickleIOManager` (the smoke example does). Compute logs can go to the same
+bucket with dagster-gcp's `GCSComputeLogManager`.
+
+### Bucket permissions
+
+Every Dagster process (webserver, daemon, code server and the runs it starts) needs to read,
+list, create, overwrite and delete objects under the prefix. On GCS, overwriting an object also
+needs delete permission. The predefined role **Storage Object User**
+(`roles/storage.objectUser`) on the bucket covers this:
+
+| permission | used for |
+| --- | --- |
+| `storage.objects.get` | reading runs, events, documents |
+| `storage.objects.list` | every query (listings with prefix and offsets) |
+| `storage.objects.create` | new objects, including create-only writes |
+| `storage.objects.delete` | overwrites (compare-and-swap updates), compaction, purges, run deletion |
+
+No bucket-level permission is needed. Writes use generation preconditions (create-only and
+compare-and-swap), which GCS enforces on any bucket. A retention policy or object holds on the
+bucket would block the overwrites and deletes; that setup has not been tested.
+
+### Choosing a layout
+
+Use **v2**, the default. It is the layout everything in "Status and limits" was measured with:
+
+- **v2 (default):** runs under date paths with their indexed columns in object metadata, a
+  create-only pointer per run id, no run counter object; events buffered per process and written
+  as immutable JSONL segments, with ids taken from the segment's GCS generation; one small
+  "latest" object per asset key for asset lookups.
+- **v1:** one object per run and one object per `store_event` call, a run counter object, and
+  event ids assigned before the write (`time`, `block` or `runseq`). Kept for comparison. Its
+  run counter caps new runs at about one a second on real GCS, and its event ids can be read out
+  of order with several writers.
+
+The two layouts name objects differently and do not read each other's data. Pick one per bucket
+prefix and keep it.
 
 ## Compaction
 
@@ -268,9 +378,33 @@ meta/event_id_counter              event id block counter (compare-and-swap)
 snapshots/, kv/                    as above
 ```
 
-## Running the experiments
+## Development
 
 Requirements: [uv](https://docs.astral.sh/uv/), and Docker for the emulator.
+
+### Running the tests
+
+```bash
+uv sync
+uv run pytest -n 8
+```
+
+With neither `STORAGE_EMULATOR_HOST` nor `DAGSTER_GCS_TEST_BUCKET` set, `pytest` starts a
+fake-gcs-server container for the session and stops it afterwards, so the suite needs no Google
+Cloud credentials. It prints a per-suite passed/failed/skipped score at the end.
+
+`pytest` exits non-zero today: Dagster's vendored upstream suites (`tests/upstream/`) include
+tests for features this backend does not support (see "Status and limits"). The expected
+failures are listed in `tests/upstream_known_failures.txt`. CI fails on any difference from that
+list, a new failure or a known failure that now passes. To compare a local run the same way:
+
+```bash
+jq -r '.failed[]' .pytest-scores.json | LC_ALL=C sort | diff tests/upstream_known_failures.txt -
+```
+
+When a change makes a listed test pass, remove it from the list in the same pull request.
+
+### Experiments, and the real-bucket target
 
 Everything runs against one of two targets, picked by environment variable:
 
@@ -315,7 +449,26 @@ READ_MODE=flush uv run pytest -n 8
 COMPACT_EAGER=1 uv run pytest -n 8
 ```
 
+The suites and experiments touch a real bucket only when `DAGSTER_GCS_TEST_BUCKET` is set (and
+`STORAGE_EMULATOR_HOST` is not). CI never sets it, so it runs against the emulator only and needs
+no credentials.
+
+### Contributing
+
+Issues and pull requests are welcome. Open pull requests against `develop`; `main` only receives
+releases. Before opening one, run the test suite as above and, for anything that changes how
+objects are written or read, say which experiments you ran and against which target. Use
+[conventional commit](https://www.conventionalcommits.org/) messages (`fix(event-log): ...`).
+
+## Support
+
+This is an experimental package maintained on a best-effort basis by Jarvus Innovations. Bug
+reports and questions are welcome as
+[GitHub issues](https://github.com/JarvusInnovations/dagster-gcs-storage/issues), but there is no
+guarantee of a response time, a fix, or compatibility with Dagster releases other than the tested
+one. To report a security problem, see [`SECURITY.md`](SECURITY.md).
+
 ## License
 
-The vendored test suites in `tests/upstream/` are Dagster's, under Apache-2.0
-(`tests/upstream/LICENSE`).
+Apache License 2.0, see [`LICENSE`](LICENSE). The vendored test suites in `tests/upstream/` are
+Dagster's, also under Apache-2.0 (`tests/upstream/LICENSE`).

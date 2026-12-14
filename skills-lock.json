@@ -1,0 +1,12 @@
+{
+  "skills": {
+    "jarvus-release-flow": {
+      "commit": "6151e67d425a1fa5d1dac71bf9af7ddd2b517c62",
+      "computedHash": "aa0eb56a4a146c566910e71e7b83c32532c1c8abcc105585cfcb9a8fee1bac8a",
+      "skillPath": "skills/jarvus-release-flow/SKILL.md",
+      "source": "JarvusInnovations/agent-skills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

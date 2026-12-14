@@ -1,7 +1,9 @@
 # Vendored upstream test suites
 
-Copied unmodified from the Dagster repository at tag `1.13.31` (the version pinned in
-`pyproject.toml`), because these modules do not ship in the PyPI wheel:
+Copied unmodified from the Dagster repository at tag `1.13.31` (the oldest release in the range
+`pyproject.toml` admits; these files, and `dagster/_utils/test/schedule_storage.py` behind
+`schedule_storage.py`, are byte-identical at `1.13.32` and `1.13.33`), because these modules do
+not ship in the PyPI wheel:
 
 | file | upstream path |
 | --- | --- |

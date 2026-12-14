@@ -1,14 +1,43 @@
 [project]
 name = "dagster-gcs-storage"
 version = "0.1.0"
-description = "Add your description here"
+description = "Experimental Dagster storage backend that keeps runs, the event log and schedules in one Google Cloud Storage bucket: no SQL database, no disk."
 readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "Jarvus Innovations" }]
 requires-python = ">=3.12"
+keywords = [
+    "dagster",
+    "gcs",
+    "google-cloud-storage",
+    "storage",
+    "event-log",
+    "run-storage",
+    "serverless",
+    "cloud-run",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Database",
+    "Topic :: System :: Distributed Computing",
+    "Typing :: Typed",
+]
 dependencies = [
-    "dagster==1.13.31",
-    "dagster-gcp==0.29.31",
+    "dagster>=1.13.31,<=1.13.33",
+    "dagster-gcp>=0.29.31,<=0.29.33",
     "google-cloud-storage>=3.17.3",
 ]
+
+[project.urls]
+Homepage = "https://github.com/JarvusInnovations/dagster-gcs-storage"
+Repository = "https://github.com/JarvusInnovations/dagster-gcs-storage"
+Issues = "https://github.com/JarvusInnovations/dagster-gcs-storage/issues"
 
 [build-system]
 requires = ["uv_build>=0.11.3,<0.12.0"]
@@ -16,7 +45,7 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
-    "dagster-webserver==1.13.31",
+    "dagster-webserver>=1.13.31,<=1.13.33",
     "pytest>=9.2.0",
     "pytest-xdist>=3.8.0",
 ]

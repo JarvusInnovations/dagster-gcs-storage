@@ -1,0 +1,18 @@
+name: 'Release: Publish PR'
+
+on:
+  pull_request:
+    branches: [ main ]
+    types: [ closed ]
+
+jobs:
+  release-publish:
+
+    runs-on: ubuntu-latest
+    steps:
+
+    # Tags the merge commit and creates the GitHub release with the bot token, so that the
+    # release's "published" event starts publish.yml (events from GITHUB_TOKEN start nothing).
+    - uses: JarvusInnovations/infra-components@channels/github-actions/release-publish/latest
+      with:
+        github-token: ${{ secrets.BOT_GITHUB_TOKEN }}
