@@ -1,0 +1,19 @@
+# Rendered into $DAGSTER_HOME/dagster.yaml by smoke.py.
+storage:
+  custom:
+    module: dagster_gcs_storage
+    class: GCSDagsterStorage
+    config:
+      bucket: {bucket}
+      prefix: {prefix}
+      layout: {layout}
+      event_id_scheme: {scheme}
+
+# Compute logs would otherwise go to local disk. (A GCS compute log manager exists in
+# dagster-gcp; it is out of scope here.)
+compute_logs:
+  module: dagster._core.storage.noop_compute_log_manager
+  class: NoOpComputeLogManager
+
+telemetry:
+  enabled: false

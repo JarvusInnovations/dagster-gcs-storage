@@ -1,0 +1,98 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main, develop ]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (dagster ${{ matrix.dagster }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # Every Dagster release the pyproject.toml range admits. The package uses Dagster's
+        # private storage internals, so a release joins the range only once it passes here.
+        dagster: [ "1.13.31", "1.13.32", "1.13.33" ]
+    env:
+      # Tests run against the fake-gcs-server emulator only. DAGSTER_GCS_TEST_BUCKET is never
+      # set here, so nothing touches a real bucket and no credentials are needed.
+      STORAGE_EMULATOR_HOST: http://127.0.0.1:4443
+    steps:
+
+    - uses: actions/checkout@v7
+
+    - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      with:
+        enable-cache: true
+
+    - name: Install dependencies
+      run: uv sync --locked
+
+    # uv.lock holds the newest tested release; swap in the one under test (dagster-gcp's
+    # 0.29.N pairs with dagster 1.13.N).
+    - name: Install dagster ${{ matrix.dagster }}
+      env:
+        DAGSTER_VERSION: ${{ matrix.dagster }}
+      run: |
+        uv pip install "dagster==${DAGSTER_VERSION}" "dagster-webserver==${DAGSTER_VERSION}" \
+          "dagster-gcp==0.29.${DAGSTER_VERSION##*.}"
+        uv pip list | grep -E '^dagster'
+
+    # Started here rather than by tests/conftest.py so the emulator version is pinned. The
+    # flags match conftest.py; it waits for the emulator and creates the test bucket.
+    - name: Start fake-gcs-server
+      run: >-
+        docker run -d --rm --name fake-gcs -p 127.0.0.1:4443:4443
+        fsouza/fake-gcs-server:1.56.1
+        -scheme http -backend memory -port 4443 -public-host 127.0.0.1:4443
+
+    # Dagster's vendored upstream suites include tests for features this backend does not
+    # support, so pytest exits non-zero. Its exit code is not the gate: the list of failed
+    # tests must match tests/upstream_known_failures.txt exactly.
+    - name: Test
+      run: uv run --no-sync pytest -n auto || true
+
+    - name: Compare failures with the known list
+      run: |
+        test -f .pytest-scores.json || { echo "::error::pytest wrote no scores (collection or session error)"; exit 1; }
+        jq -r '.failed[]' .pytest-scores.json | LC_ALL=C sort > failed.txt
+        if ! diff -u tests/upstream_known_failures.txt failed.txt; then
+          echo "::error::Failed tests differ from tests/upstream_known_failures.txt (+ new failure, - known failure that now passes)"
+          exit 1
+        fi
+        jq -r '.scores | to_entries[] | "\(.key): \(.value.passed) passed, \(.value.failed) failed, \(.value.skipped) skipped"' .pytest-scores.json
+
+  build:
+    runs-on: ubuntu-latest
+    steps:
+
+    - uses: actions/checkout@v7
+
+    - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+    - name: Build sdist and wheel
+      run: uv build
+
+    - name: Check distribution metadata
+      run: uvx twine check --strict dist/*
+
+    - name: Check the wheel ships only the package
+      run: |
+        unzip -Z1 dist/*.whl | tee wheel-files.txt
+        if grep -vE '^dagster_gcs_storage(/|-[^/]+\.dist-info/)' wheel-files.txt; then
+          echo "::error::wheel contains files outside the package"
+          exit 1
+        fi
+
+    - name: Import the installed wheel
+      run: |
+        uv venv --python 3.12 /tmp/wheel-venv
+        uv pip install --python /tmp/wheel-venv/bin/python dist/*.whl
+        cd /tmp && /tmp/wheel-venv/bin/python -c "import dagster_gcs_storage; print(dagster_gcs_storage.GCSDagsterStorage)"

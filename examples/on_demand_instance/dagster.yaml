@@ -1,0 +1,66 @@
+# Instance config for a Dagster deployment that costs nothing at rest: webserver, daemon and code
+# server on Cloud Run scaling to zero, all state in one GCS bucket. Every process (webserver,
+# daemon, code server, and the runs the daemon launches) uses this same file as
+# $DAGSTER_HOME/dagster.yaml. Credentials: Application Default Credentials (on Cloud Run, the
+# service account the service runs as); it needs object read, create and delete on the bucket.
+
+# Runs, the event log, schedules, sensors, backfills and daemon heartbeats: dagster-gcs-storage.
+storage:
+  custom:
+    module: dagster_gcs_storage
+    class: GCSDagsterStorage
+    config:
+      bucket:
+        env: DAGSTER_BUCKET
+      prefix: dagster/state  # every storage object lives under this prefix
+
+# Step stdout and stderr: dagster-gcp's GCS compute log manager, into the same bucket under its
+# own prefix. local_dir is a scratch directory inside the container (Cloud Run's filesystem is
+# in memory); logs are uploaded when a step finishes, and every upload_interval seconds while it
+# runs if set.
+compute_logs:
+  module: dagster_gcp.gcs.compute_log_manager
+  class: GCSComputeLogManager
+  config:
+    bucket:
+      env: DAGSTER_BUCKET
+    prefix: dagster/compute-logs
+    local_dir: /tmp/dagster-compute-logs
+    upload_interval: 30
+
+# Runs launched from the UI, from schedules, sensors and backfills wait in a queue that the
+# daemon drains. This needs `dagster-daemon run` to be running whenever a queued run should
+# start; on Cloud Run that means the daemon service is up (min instances 1) while there is work.
+run_coordinator:
+  module: dagster._core.run_coordinator
+  class: QueuedRunCoordinator
+  config:
+    max_concurrent_runs: 4
+
+# Alternative with no daemon at all: runs launched from the UI start at once, in the webserver's
+# code server, and nothing else ever starts a run (no schedules, sensors, backfills or queue).
+# With no run_coordinator section, Dagster 1.13 defaults to the QueuedRunCoordinator, so name
+# this one explicitly when no daemon runs:
+#
+# run_coordinator:
+#   module: dagster._core.run_coordinator
+#   class: DefaultRunCoordinator
+
+# The default run launcher starts each run as a subprocess of the code server that holds its
+# code, so a run lives as long as that container: keep the code server's request timeout and
+# CPU allocation ("CPU always allocated") long enough for the longest run.
+run_launcher:
+  module: dagster._core.launcher
+  class: DefaultRunLauncher
+
+# Keep skipped sensor ticks for a week (Dagster's default) and everything else forever; the
+# schedule storage pages ticks, so this bounds the bucket's tick objects.
+retention:
+  sensor:
+    purge_after_days:
+      skipped: 7
+      failure: 30
+      success: -1
+
+telemetry:
+  enabled: false
