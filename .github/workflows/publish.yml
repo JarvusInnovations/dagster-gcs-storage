@@ -1,0 +1,58 @@
+name: Publish to PyPI
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+
+    - uses: actions/checkout@v7
+
+    - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+    # The version in pyproject.toml on develop is a placeholder; the release tag (vX.Y.Z or
+    # vX.Y.Z-rc.N, from the Release PR title) is the version that ships.
+    - name: Set the package version from the release tag
+      env:
+        RELEASE_TAG: ${{ github.event.release.tag_name }}
+      run: |
+        [[ "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]] \
+          || { echo "::error::release tag ${RELEASE_TAG} is not vX.Y.Z or vX.Y.Z-rc.N"; exit 1; }
+        uv version --frozen "${RELEASE_TAG#v}"
+
+    - name: Build sdist and wheel
+      run: uv build
+
+    - name: Check distribution metadata
+      run: uvx twine check --strict dist/*
+
+    - uses: actions/upload-artifact@v7
+      with:
+        name: dist
+        path: dist/
+        if-no-files-found: error
+
+  pypi:
+    needs: build
+    runs-on: ubuntu-latest
+    # The PyPI trusted publisher is registered for this workflow file (publish.yml) and this
+    # environment name; changing either breaks publishing until PyPI is updated to match.
+    environment:
+      name: pypi
+      url: https://pypi.org/p/dagster-gcs-storage
+    permissions:
+      id-token: write  # trusted publishing: no API token
+    steps:
+
+    - uses: actions/download-artifact@v8
+      with:
+        name: dist
+        path: dist/
+
+    - uses: pypa/gh-action-pypi-publish@release/v1
