@@ -29,8 +29,8 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
-    "dagster==1.13.31",
-    "dagster-gcp==0.29.31",
+    "dagster>=1.13.31,<=1.13.33",
+    "dagster-gcp>=0.29.31,<=0.29.33",
     "google-cloud-storage>=3.17.3",
 ]
 
@@ -45,7 +45,7 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
-    "dagster-webserver==1.13.31",
+    "dagster-webserver>=1.13.31,<=1.13.33",
     "pytest>=9.2.0",
     "pytest-xdist>=3.8.0",
 ]
