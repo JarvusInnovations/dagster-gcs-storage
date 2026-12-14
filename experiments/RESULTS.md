@@ -59,6 +59,8 @@ storage (empty cells before that).
 | 2026-12-05 | compaction, real GCS bucket, READ_MODE=flush | 52 / 1 / 0 | 111 / 16 / 23 | 37 / 0 / 0 |
 | 2026-12-05 | compaction, emulator, COMPACT_EAGER=1 | 52 / 1 / 0 | 110 / 17 / 23 | 37 / 0 / 0 |
 | 2026-12-05 | compaction, emulator, COMPACT_EAGER=1, READ_MODE=flush | 52 / 1 / 0 | 111 / 16 / 23 | 37 / 0 / 0 |
+| 2026-12-13 | dagster 1.13.32 (pyproject range 1.13.31 to 1.13.33), emulator | 52 / 1 / 0 | 110 / 17 / 23 | 37 / 0 / 0 |
+| 2026-12-13 | dagster 1.13.33 (pyproject range 1.13.31 to 1.13.33), emulator | 52 / 1 / 0 | 110 / 17 / 23 | 37 / 0 / 0 |
 <!-- scores:end -->
 
 ## Emulator check (`experiments/precondition_probe.py`, formerly `emulator_probe.py`)

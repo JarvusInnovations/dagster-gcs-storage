@@ -18,10 +18,14 @@ which runs Dagster's webserver, daemon and code server on Cloud Run with no data
 inconvenience, not an outage. The details and measurements behind everything in this section are
 in [`experiments/RESULTS.md`](experiments/RESULTS.md).
 
-**Tested with Dagster 1.13.31 and dagster-gcp 0.29.31 only.** The package pins both exactly. It
-subclasses Dagster's private storage classes (`dagster._core.storage...`) and imports other
-private modules, which can change in any Dagster release, so no other version is known to work.
-Python 3.12.
+**Supported Dagster versions: 1.13.31 to 1.13.33** (dagster-gcp 0.29.31 to 0.29.33), Python
+3.12. The package subclasses Dagster's private storage classes (`dagster._core.storage...`) and
+imports other private modules, which can change in any Dagster release, so `pyproject.toml`
+admits only releases that have been tested and nothing newer. All the measurements below, and
+every real-bucket run, used 1.13.31. On the emulator, 1.13.32 and 1.13.33 pass the test suite
+with exactly the same results, and the end-to-end smoke example (`examples/two_assets/`) passes on
+1.13.33; CI runs the suite on each release in the range. A new Dagster release joins the range
+once it passes there.
 
 **What has been run against a real GCS bucket** (as well as the
 [fake-gcs-server](https://github.com/fsouza/fake-gcs-server) emulator):
@@ -69,8 +73,9 @@ requests a minute on real GCS with nothing scheduled.
 uv add dagster-gcs-storage
 ```
 
-or `pip install dagster-gcs-storage`. This also installs `dagster` and `dagster-gcp` at the
-tested versions.
+or `pip install dagster-gcs-storage`. This also installs `dagster` and `dagster-gcp` within the
+supported range above; a project that already depends on a Dagster release outside that range
+cannot install it.
 
 ## Supported model
 
