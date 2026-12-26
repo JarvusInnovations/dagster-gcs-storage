@@ -61,8 +61,8 @@ No spec exists yet; this plan creates them. Each spec above, once written, goes 
    skill's references and run it) to confirm each spec matches the code.
 
 Decisions the specs must link to (proposed, awaiting the owner's review):
-[0002 event ids from segment generations](../specs/decisions/0002-event-ids-from-segment-generations.md),
-[0003 create-only generation claim markers](../specs/decisions/0003-create-only-generation-claim-markers.md).
+[0001 event ids from segment generations](../specs/decisions/0001-event-ids-from-segment-generations.md),
+[0002 create-only generation claim markers](../specs/decisions/0002-create-only-generation-claim-markers.md).
 
 ## Validation
 

@@ -6,11 +6,11 @@ superseded_by:
 governs: []
 ---
 
-# 0002: Take event ids from the segment's GCS generation
+# 0001: Take event ids from the segment's GCS generation
 
-Decided by the project owner. This record was written after the fact from pull requests #1 and
-# 2 and `experiments/RESULTS.md`, "Experiment 3 on real GCS", "Layout v2" ("What changed and
-why", "Event id encoding and its limits", "A. Generation ordering").
+Decided by the project owner. This record was written after the fact from pull requests #1 and #2
+and `experiments/RESULTS.md`, "Experiment 3 on real GCS", "Layout v2" ("What changed and why",
+"Event id encoding and its limits", "A. Generation ordering").
 
 ## Question
 
@@ -25,7 +25,6 @@ cursor N" does not skip events?
 - Dagster's `store_event` returns nothing and no caller reads an id back from it, so the id is
   not needed at store time.
 - Dagster's `EventLogCursor` assumes ids increase in commit order.
-- Ids must fit a signed 64-bit integer.
 
 ## Options
 
@@ -82,4 +81,4 @@ holding an id it took earlier, which is what made `time` and `block` skip events
 
 Consequences: pull request #2 left two questions open. The late segment led to the settle
 window, and the open question whether generations can collide across object names was
-answered yes, which led to claim markers ([0003](0003-create-only-generation-claim-markers.md)).
+answered yes, which led to claim markers ([0002](0002-create-only-generation-claim-markers.md)).

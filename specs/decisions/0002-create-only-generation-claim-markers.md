@@ -6,7 +6,7 @@ superseded_by:
 governs: []
 ---
 
-# 0003: Claim each segment's generation with a create-only marker
+# 0002: Claim each segment's generation with a create-only marker
 
 Decided by the project owner. This record was written after the fact from pull requests #4
 ("generation collisions in layout v2 storage ids", the proposal) and #5 ("claim each segment
@@ -44,12 +44,10 @@ segment whose generation is claimed by another name.
 
 ### B: Spend id bits on a hash of the segment name
 
-- **Buys:** no extra request.
 - **Costs:** only makes a collision rarer; it does not remove it.
 
 ### C: Break ties by segment name at read time
 
-- **Buys:** no extra request or object.
 - **Costs:** cannot give global ids, because a reader of one run never lists the other run's
   segment.
 
@@ -63,8 +61,8 @@ The build changed the proposal in two places:
 - The proposal let a reader skip the marker read when a segment's generation is unique in its
   listing. That holds only for a listing that covers every segment, and a run read cannot see a
   cross-run rival. So run reads always learn the owner from a marker listing, and only complete
-  listings use the uniqueness shortcut, after the settle window, which already assumes a segment is listable
-  within the window of its generation.
+  listings use the uniqueness shortcut, after the settle window, which already assumes a segment
+  is listable within the window of its generation.
 - The proposal had the writer delete its marker once the window passed. The build keeps markers,
   because without its marker a leftover losing segment would be read again; compaction or a
   lifecycle rule may remove them only after `repair_unclaimed` has passed over those segments.
