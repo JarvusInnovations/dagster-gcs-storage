@@ -1,12 +1,12 @@
 ---
-status: accepted
+status: proposed
 date: 2026-12-05
 supersedes: []
 superseded_by:
 governs: []
 ---
 
-# 0002: Make layout v2 the default and keep v1 only for comparison
+# 0001: Make layout v2 the default and keep v1 only for comparison
 
 Decided by the project owner. This record was written after the fact from pull request #2
 ("layout v2 with JSONL event segments, generation ids, date paths and latest asset objects"),
@@ -71,11 +71,4 @@ Consequences: the upstream event log suite lost one test in buffer mode
 (`test_event_log_storage_watch`, provisional ids change after a flush) and kept its score in flush
 mode; the critical events (run status, step results, asset events) are flushed at once so they are
 durable before a run reports success. The event-id part of v2 has its own record,
-[0003](0003-event-ids-from-segment-generations.md).
-
-## Revisit if
-
-- Real GCS stops limiting writes to a single object name, or cold reads stop being the common
-  case, so the costs that ruled out v1 no longer apply.
-- Warm filtered run queries become the dominant cost (pull request #2 noted that past-date
-  listings could be cached).
+[0002](0002-event-ids-from-segment-generations.md).

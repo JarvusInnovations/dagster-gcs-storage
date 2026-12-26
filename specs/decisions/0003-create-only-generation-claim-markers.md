@@ -1,12 +1,12 @@
 ---
-status: accepted
+status: proposed
 date: 2026-12-05
 supersedes: []
 superseded_by:
 governs: []
 ---
 
-# 0005: Claim each segment's generation with a create-only marker
+# 0003: Claim each segment's generation with a create-only marker
 
 Decided by the project owner. This record was written after the fact from pull requests #4
 ("generation collisions in layout v2 storage ids", the proposal) and #5 ("claim each segment
@@ -81,8 +81,3 @@ off, the same pilot gave duplicate ids to every reader. Requests per event at on
 segment rose from 1.000 to 2.000, flush latency p50 from 133 to 152 ms to 257 to 289 ms, and the
 smoke example from 31 to 38 to 36 to 44 requests per job. One residual case remains: two colliding
 writers that both stall more than 30 s between write and claim.
-
-## Revisit if
-
-- GCS documents unique generations across object names.
-- The extra write per segment becomes the limiting cost of the write path.

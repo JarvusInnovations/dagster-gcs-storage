@@ -53,20 +53,19 @@ No spec exists yet; this plan creates them. Each spec above, once written, goes 
 
 1. Write each spec from the current README and `experiments/RESULTS.md`, stating rules, not
    measurements. Cite the RESULTS section a rule rests on instead of copying its numbers.
-2. Link each governed rule in one line to its decision record. The records were accepted with
-   `governs: []` because no spec existed yet, and accepted records are frozen, so the link runs
-   from the spec to the record only.
+2. Link each governed rule in one line to its decision record. Set each record's `governs:` to
+   the specs it shaped before the owner accepts it; once accepted, a record is frozen.
 3. Trim the README sections whose rules moved into specs down to a user-facing summary that
    points at the spec, so the rule keeps one home.
 4. Read each spec against `src/dagster_gcs_storage/` (or set up the spec drift auditor from the
    skill's references and run it) to confirm each spec matches the code.
 
-Decisions the specs must link to:
-[0002 layout v2 over v1](../specs/decisions/0002-layout-v2-over-v1.md),
-[0003 event ids from segment generations](../specs/decisions/0003-event-ids-from-segment-generations.md),
-[0005 create-only generation claim markers](../specs/decisions/0005-create-only-generation-claim-markers.md),
-[0006 per-process re-list below the cursor](../specs/decisions/0006-per-process-relist-below-cursor.md),
-[0007 no per-day merged object](../specs/decisions/0007-no-per-day-compacted-object.md).
+Decisions the specs must link to (proposed, awaiting the owner's review):
+[0001 layout v2 over v1](../specs/decisions/0001-layout-v2-over-v1.md),
+[0002 event ids from segment generations](../specs/decisions/0002-event-ids-from-segment-generations.md),
+[0003 create-only generation claim markers](../specs/decisions/0003-create-only-generation-claim-markers.md),
+[0004 per-process re-list below the cursor](../specs/decisions/0004-per-process-relist-below-cursor.md),
+[0005 no per-day merged object](../specs/decisions/0005-no-per-day-compacted-object.md).
 
 ## Validation
 

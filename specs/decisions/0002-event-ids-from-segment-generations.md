@@ -1,12 +1,12 @@
 ---
-status: accepted
+status: proposed
 date: 2026-12-05
 supersedes: []
 superseded_by:
 governs: []
 ---
 
-# 0003: Take event ids from the segment's GCS generation
+# 0002: Take event ids from the segment's GCS generation
 
 Decided by the project owner. This record was written after the fact from pull requests #1 and
 # 2 and `experiments/RESULTS.md`, "Experiment 3 on real GCS", "Layout v2" ("What changed and
@@ -81,10 +81,5 @@ holding an id it took earlier, which is what made `time` and `block` skip events
 `time` and `block` still work in v2 through `event_id_scheme`; `runseq` does not.
 
 Consequences: pull request #2 left two questions open. The late segment led to the settle
-window, and the open question whether generations can collide across object names was answered yes, which led
-to claim markers ([0005](0005-create-only-generation-claim-markers.md)).
-
-## Revisit if
-
-- GCS stops issuing generations as increasing commit timestamps, or documents that it may.
-- Segments need more than 1,000 events each, or the int64 limit comes within the life of a bucket.
+window, and the open question whether generations can collide across object names was
+answered yes, which led to claim markers ([0003](0003-create-only-generation-claim-markers.md)).

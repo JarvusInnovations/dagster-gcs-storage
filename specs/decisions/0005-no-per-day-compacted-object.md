@@ -1,12 +1,12 @@
 ---
-status: accepted
+status: proposed
 date: 2026-12-05
 supersedes: []
 superseded_by:
 governs: []
 ---
 
-# 0007: Compact to one object per run, with no per-day merged object
+# 0005: Compact to one object per run, with no per-day merged object
 
 Decided by the project owner. This record was written after the fact from pull request #12
 ("compact finished runs into one object per run") and `experiments/RESULTS.md`, "Compaction",

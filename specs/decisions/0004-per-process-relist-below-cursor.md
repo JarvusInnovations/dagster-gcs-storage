@@ -1,12 +1,12 @@
 ---
-status: accepted
+status: proposed
 date: 2026-12-05
 supersedes: []
 superseded_by:
 governs: []
 ---
 
-# 0006: Re-list below the cursor per process for segments later than the settle window
+# 0004: Re-list below the cursor per process for segments later than the settle window
 
 Decided by the project owner. This record was written after the fact from pull request #7
 ("cursor reads that stay correct beyond the settle window") and `experiments/RESULTS.md`, "Cursor
@@ -75,9 +75,3 @@ Consequences: `late_segments: log` now logs a late segment once, replacing the o
 the re-list, tails missed 0 and duplicated 0 events on both targets under injected lateness. A
 process that starts from an integer cursor relies on the settle window alone, and
 `get_maximum_record_id` high-water users are not covered.
-
-## Revisit if
-
-- A consumer needs the guarantee across processes or restarts.
-- A segment is seen becoming visible deeper than the 600 s stretch.
-- Per-scope memory becomes a problem at the write rates of a real deployment.
