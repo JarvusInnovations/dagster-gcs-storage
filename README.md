@@ -95,7 +95,8 @@ cannot install it.
   until they have a new event to send them with). So within one process a tail misses nothing
   that becomes visible up to 10 minutes late. A process that starts from an integer cursor has
   only the settle window (see `RESULTS.md`, "Cursor reads without a time bound"). A full re-read
-  always sees every event.
+  always sees every event. Not Dagster's `default_run_scoped_event_tailer_offset`, because only the
+  step-delegating executor uses it and its in-memory dedup is lost on a restart too.
 - **Storage ids are unique (v2): every segment claims its generation.** Two segments that commit
   in the same microsecond get the same GCS generation (63 of 120,000 segments written by 48
   concurrent writers, about 500 writes per second). After each segment write the writer creates
@@ -285,7 +286,9 @@ prefix and keep it.
 Every flush writes a small segment and a claim marker, so a finished run leaves many small
 objects (a 90-step multiprocess run: about 4,500 segments and 4,500 markers), and every read
 that lists them pays for them. Compaction folds a finished run into one object and deletes its
-segments and markers. Readers see exactly the same events, storage ids and order before, during
+segments and markers. Not a per-day object merging runs, because it would not cut the bytes a
+cold global read downloads and deserializes and would need a cross-run merge with its own crash
+and race rules. Readers see exactly the same events, storage ids and order before, during
 and after (`src/dagster_gcs_storage/compaction.py` has the layout, the reader rules and why
 concurrent readers, crashes and two compactors at once are safe; `RESULTS.md`, "Compaction", the
 measurements).
