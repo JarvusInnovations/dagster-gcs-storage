@@ -6,6 +6,13 @@
       "skillPath": "skills/jarvus-release-flow/SKILL.md",
       "source": "JarvusInnovations/agent-skills",
       "sourceType": "github"
+    },
+    "specops": {
+      "commit": "c77206918b13b949b2536095c47d5621a5e33ffd",
+      "computedHash": "766ea763221e2b8e6fdf4cb411da3cbc28ce2e927e31dc8ce471062a9c03e55f",
+      "skillPath": "skills/specops/SKILL.md",
+      "source": "JarvusInnovations/specops",
+      "sourceType": "github"
     }
   },
   "version": 2
