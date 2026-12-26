@@ -273,6 +273,9 @@ Use **v2**, the default. It is the layout everything in "Status and limits" was 
   event ids assigned before the write (`time`, `block` or `runseq`). Kept for comparison. Its
   run counter caps new runs at about one a second on real GCS, and its event ids can be read out
   of order with several writers.
+  Its default id scheme is `time`. Not `block` or `runseq`, because `block` reorders whole blocks
+  of a multiprocess run and `runseq` loses events when several processes write one run
+  (`experiments/RESULTS.md`, "Experiment 3").
 
 The two layouts name objects differently and do not read each other's data. Pick one per bucket
 prefix and keep it.

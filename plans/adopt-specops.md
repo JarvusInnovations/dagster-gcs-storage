@@ -62,7 +62,6 @@ No spec exists yet; this plan creates them. Each spec above, once written, goes 
    skill's references and run it) to confirm each spec matches the code.
 
 Decisions the specs must link to:
-[0001 time as the v1 event-id default](../specs/decisions/0001-time-event-ids-as-v1-default.md),
 [0002 layout v2 over v1](../specs/decisions/0002-layout-v2-over-v1.md),
 [0003 event ids from segment generations](../specs/decisions/0003-event-ids-from-segment-generations.md),
 [0005 create-only generation claim markers](../specs/decisions/0005-create-only-generation-claim-markers.md),
