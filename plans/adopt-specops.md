@@ -65,7 +65,6 @@ Decisions the specs must link to:
 [0001 time as the v1 event-id default](../specs/decisions/0001-time-event-ids-as-v1-default.md),
 [0002 layout v2 over v1](../specs/decisions/0002-layout-v2-over-v1.md),
 [0003 event ids from segment generations](../specs/decisions/0003-event-ids-from-segment-generations.md),
-[0004 settle window for cursor reads](../specs/decisions/0004-settle-window-for-cursor-reads.md),
 [0005 create-only generation claim markers](../specs/decisions/0005-create-only-generation-claim-markers.md),
 [0006 per-process re-list below the cursor](../specs/decisions/0006-per-process-relist-below-cursor.md),
 [0007 no per-day merged object](../specs/decisions/0007-no-per-day-compacted-object.md).

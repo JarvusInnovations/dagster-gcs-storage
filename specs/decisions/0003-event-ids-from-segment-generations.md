@@ -80,9 +80,8 @@ holding an id it took earlier, which is what made `time` and `block` skip events
 
 `time` and `block` still work in v2 through `event_id_scheme`; `runseq` does not.
 
-Consequences: two questions were left open by pull request #2 and became their own decisions.
-The late segment led to the settle window ([0004](0004-settle-window-for-cursor-reads.md)), and
-the open question whether generations can collide across object names was answered yes, which led
+Consequences: pull request #2 left two questions open. The late segment led to the settle
+window, and the open question whether generations can collide across object names was answered yes, which led
 to claim markers ([0005](0005-create-only-generation-claim-markers.md)).
 
 ## Revisit if

@@ -63,8 +63,7 @@ The build changed the proposal in two places:
 - The proposal let a reader skip the marker read when a segment's generation is unique in its
   listing. That holds only for a listing that covers every segment, and a run read cannot see a
   cross-run rival. So run reads always learn the owner from a marker listing, and only complete
-  listings use the uniqueness shortcut, after the settle window
-  ([0004](0004-settle-window-for-cursor-reads.md)), which already assumes a segment is listable
+  listings use the uniqueness shortcut, after the settle window, which already assumes a segment is listable
   within the window of its generation.
 - The proposal had the writer delete its marker once the window passed. The build keeps markers,
   because without its marker a leftover losing segment would be read again; compaction or a

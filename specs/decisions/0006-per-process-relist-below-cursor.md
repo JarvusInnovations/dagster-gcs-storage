@@ -14,8 +14,7 @@ reads without a time bound".
 
 ## Question
 
-The settle window ([0004](0004-settle-window-for-cursor-reads.md)) makes a cursor safe only
-against lateness shorter than the window. How should cursor reads handle a segment that becomes
+The settle window makes a cursor safe only against lateness shorter than the window. How should cursor reads handle a segment that becomes
 visible later than that?
 
 ## Constraints
