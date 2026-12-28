@@ -60,7 +60,7 @@ No spec exists yet; this plan creates them. Each spec above, once written, goes 
 4. Read each spec against `src/dagster_gcs_storage/` (or set up the spec drift auditor from the
    skill's references and run it) to confirm each spec matches the code.
 
-Decisions the specs must link to (proposed, awaiting the owner's review):
+Decisions the specs must link to (both accepted):
 [0001 event ids from segment generations](../specs/decisions/0001-event-ids-from-segment-generations.md),
 [0002 create-only generation claim markers](../specs/decisions/0002-create-only-generation-claim-markers.md).
 
